@@ -252,28 +252,12 @@ async fn main() {
         }
     };
 
-    let node_registry = Arc::new(nodes::NodeRegistry::from_config(&config));
-    nodes::spawn_poller(node_registry.clone());
-
     // Apply per-key enforcement policy from [[keys]] config to the budget guard.
     let mut budget = BudgetGuard::new();
     // Durable ledger (ADR 0001): spend, holds, rate window, and loop blocks
     // survive restart and crash. Unusable storage fails closed at boot — a
     // gateway that cannot persist its ledger must not pretend to enforce.
-    let ledger = match std::env::var("STOKE_LEDGER_PATH") {
-        Ok(path) if !path.is_empty() => crate::ledger::Ledger::open(std::path::Path::new(&path)),
-        _ => {
-            let home = std::env::var("HOME").unwrap_or_default();
-            crate::ledger::Ledger::open(
-                std::path::Path::new(&home).join(".stoke").join("ledger.db").as_path(),
-            )
-        }
-    }
-    .or_else(|e| {
-        // No silent fallback: refuse to serve metered traffic unenforced.
-        Err::<crate::ledger::Ledger, String>(format!("ledger: {e}"))
-    });
-    let ledger = match ledger {
+    let ledger = match ledger::Ledger::open(&ledger::ledger_path()) {
         Ok(l) => l,
         Err(e) => {
             tracing::error!("{e}");
@@ -301,6 +285,11 @@ async fn main() {
             );
         }
     }
+
+    // Start discovery only after the ledger has acquired its process lock and
+    // validated its installation salt.
+    let node_registry = Arc::new(nodes::NodeRegistry::from_config(&config));
+    nodes::spawn_poller(node_registry.clone());
 
     let state = AppState {
         config: Arc::new(config),
@@ -648,13 +637,14 @@ async fn budget_stats(State(state): State<AppState>, headers: axum::http::Header
                 .unwrap_or(true) // dev-mode (no auth): keep the legacy view
         })
         .map(|(key, spend, limit, recent_rpm, estimated, reserved)| {
+            let key_id = state.budget.durable_key_id_for(key);
             json!({
                 // Legacy 8-char prefix (not a raw secret) for consumers that
                 // already key off `key`.
                 "key": &key[..8.min(key.len())],
                 // key_id — the stable ledger identity; raw secrets never
                 // appear in operator-facing responses (prefix is not an id).
-                "key_id": state.budget.durable_key_id_for(key),
+                "key_id": key_id,
                 "spend_usd": spend,
                 "limit_usd": limit,
                 "recent_requests": recent_rpm,
@@ -666,7 +656,7 @@ async fn budget_stats(State(state): State<AppState>, headers: axum::http::Header
                 "reserved_usd": reserved,
                 // Durable figures come from the ledger; the in-memory mirror
                 // is per-process and may trail after a restart.
-                "durable": true,
+                "durable": key_id.is_some(),
             })
         })
         .collect();

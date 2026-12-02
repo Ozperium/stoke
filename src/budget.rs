@@ -129,8 +129,6 @@ pub struct BudgetGuard {
     /// Durable ledger (ADR 0001). None = memory-only mode (tests); the
     /// gateway always wires one.
     ledger: Option<Arc<crate::ledger::Ledger>>,
-    /// key -> derived stable ledger id (cache; raw keys never stored).
-    key_ids: RwLock<HashMap<String, String>>,
     /// API key -> cumulative spend in USD
     spend: RwLock<HashMap<String, f64>>,
     /// The share of `spend` that Stoke estimated rather than read from a
@@ -174,7 +172,6 @@ impl BudgetGuard {
     pub fn new() -> Self {
         Self {
             ledger: None,
-            key_ids: RwLock::new(HashMap::new()),
             spend: RwLock::new(HashMap::new()),
             estimated: RwLock::new(HashMap::new()),
             reserved: RwLock::new(HashMap::new()),
@@ -237,34 +234,9 @@ impl BudgetGuard {
         self.ledger = Some(ledger);
     }
 
-    /// Stable durable id for a key. Raw keys never enter the ledger: the id
-    /// is SHA-256 over (secret, per-installation salt), hex. Secret rotation
-    /// with the same id keeps spend; the id survives config reordering
-    /// because the salt lives in the ledger itself.
-    /// Public read for /v1/budget: report the stable id, never the secret.
-    pub fn durable_key_id_for(&self, key: &str) -> String {
-        self.durable_key_id(key)
-    }
-    fn durable_key_id(&self, key: &str) -> String {
-        if let Some(id) = self.key_ids.read().unwrap().get(key) {
-            return id.clone();
-        }
-        let salt = self
-            .ledger
-            .as_ref()
-            .and_then(|l| l.install_salt().ok())
-            .unwrap_or_default();
-        use sha2::{Digest, Sha256};
-        let mut hasher = Sha256::new();
-        hasher.update(&salt);
-        hasher.update(key.as_bytes());
-        let digest = hasher.finalize();
-        let id = hex::encode(digest);
-        self.key_ids
-            .write()
-            .unwrap()
-            .insert(key.to_string(), id.clone());
-        id
+    /// Only a validated ledger can supply a durable identity.
+    pub fn durable_key_id_for(&self, key: &str) -> Option<String> {
+        self.ledger.as_ref().map(|ledger| ledger.key_id(key))
     }
 
     /// Set a budget limit for an API key. Applied at startup from [[keys]] config.
@@ -338,7 +310,7 @@ impl BudgetGuard {
                 // not in the in-memory map — the gate must count them or
                 // concurrent streams overshoot the cap after a restart.
                 let ledger_held = self.ledger.as_ref().and_then(|ledger| {
-                    let key_id = self.durable_key_id(key);
+                    let key_id = ledger.key_id(key);
                     ledger.held(&key_id).ok()
                 });
                 let committed = match ledger_held {
@@ -363,10 +335,11 @@ impl BudgetGuard {
                 // Durable bucket when the ledger is attached: the window
                 // survives restart, so a crash cannot refresh the quota.
                 if let Some(ledger) = &self.ledger {
-                    let key_id = self.durable_key_id(key);
+                    let key_id = ledger.key_id(key);
                     match ledger.record_rate_hit(&key_id) {
                         Ok(count) => {
-                            if count >= rpm as i64 {
+                            // record_rate_hit includes the current request.
+                            if count > i64::from(rpm) {
                                 return Err(format!(
                                     "Rate limit exceeded (durable ledger): {count}/{rpm} rpm for key {}",
                                     &key[..8.min(key.len())]
@@ -437,7 +410,7 @@ impl BudgetGuard {
                 // Trip the circuit breaker — durably first, then in memory,
                 // so a crash right after tripping cannot lose the block.
                 if let Some(ledger) = &self.ledger {
-                    let key_id = self.durable_key_id(key);
+                    let key_id = ledger.key_id(key);
                     let until_epoch =
                         chrono::Utc::now().timestamp() + self.loop_block_duration.as_secs() as i64;
                     if let Err(e) = ledger.set_loop_block(&key_id, until_epoch) {
@@ -510,7 +483,7 @@ impl BudgetGuard {
     pub fn record_spend(&self, key: &str, cost_usd: f64) {
         self.record_spend_memory(key, cost_usd, false);
         if let Some(ledger) = &self.ledger {
-            let key_id = self.durable_key_id(key);
+            let key_id = ledger.key_id(key);
             if let Err(e) = ledger.record_spend(&key_id, cost_usd, false) {
                 tracing::error!(
                     "ledger: plain spend failed for key_id {}: {} — run `stoke ledger reconcile`",
@@ -578,7 +551,7 @@ impl BudgetGuard {
             return Ok(None); // unlimited key: nothing to protect
         }
         if let Some(ledger) = ledger {
-            let key_id = self.durable_key_id(key);
+            let key_id = ledger.key_id(key);
             let reservation_id = ledger
                 .reserve_if_fits(&key_id, amount, limit)?
                 .ok_or_else(|| {
@@ -656,7 +629,7 @@ impl BudgetGuard {
     pub fn record_spend_estimated(&self, key: &str, cost_usd: f64) {
         self.record_spend_memory(key, cost_usd, true);
         if let Some(ledger) = &self.ledger {
-            let key_id = self.durable_key_id(key);
+            let key_id = ledger.key_id(key);
             if let Err(e) = ledger.record_spend(&key_id, cost_usd, true) {
                 tracing::error!(
                     "ledger: estimated spend failed for key_id {}: {} — run `stoke ledger reconcile`",
@@ -710,7 +683,7 @@ impl BudgetGuard {
                     .ledger
                     .as_ref()
                     .and_then(|ledger| {
-                        let key_id = self.durable_key_id(k);
+                        let key_id = ledger.key_id(k);
                         let s = ledger.spend(&key_id).ok()?;
                         let h = ledger.held(&key_id).ok()?;
                         Some((s, h))
@@ -887,6 +860,31 @@ mod tests {
     /// mutate them must not run concurrently with each other.
     static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+    #[tokio::test]
+    async fn durable_one_rpm_admits_the_first_request() {
+        // Repeat with a fresh fixture if the wall clock crosses the minute.
+        for _ in 0..3 {
+            let mut first_guard = BudgetGuard::new();
+            let ledger = Arc::new(crate::ledger::Ledger::open_in_memory().unwrap());
+            first_guard.attach_ledger(Arc::clone(&ledger));
+            first_guard.set_rate_limit("k", 1);
+            // A second guard must see the stored count without local timestamps.
+            let mut second_guard = BudgetGuard::new();
+            second_guard.attach_ledger(ledger);
+            second_guard.set_rate_limit("k", 1);
+            let minute = chrono::Utc::now().timestamp() / 60;
+            let first = first_guard.check("k").await;
+            let subsequent = second_guard.check("k").await;
+            if minute == chrono::Utc::now().timestamp() / 60 {
+                first.expect("first request must fit at 1 RPM");
+                let err = subsequent.unwrap_err();
+                assert!(err.contains("Rate limit exceeded (durable ledger)"), "{err}");
+                return;
+            }
+        }
+        panic!("clock crossed the RPM window during every test attempt");
+    }
+
         #[test]
     fn try_reserve_writes_the_durable_hold_when_a_ledger_is_attached() {
         let mut guard = BudgetGuard::new();
@@ -894,7 +892,7 @@ mod tests {
         let ledger = std::sync::Arc::new(crate::ledger::Ledger::open_in_memory().unwrap());
         guard.attach_ledger(std::sync::Arc::clone(&ledger));
         let guard = std::sync::Arc::new(guard);
-        let key_id = guard.durable_key_id_for("k");
+        let key_id = guard.durable_key_id_for("k").unwrap();
         let mut reservation = guard
             .try_reserve("k", 0.25)
             .unwrap()
@@ -1188,7 +1186,7 @@ mod reservation_tests {
         let ledger = std::sync::Arc::new(crate::ledger::Ledger::open_in_memory().unwrap());
         guard.attach_ledger(std::sync::Arc::clone(&ledger));
         let guard = std::sync::Arc::new(guard);
-        let key_id = guard.durable_key_id_for("k");
+        let key_id = guard.durable_key_id_for("k").unwrap();
         let mut first = guard.try_reserve("k", 0.40).unwrap().unwrap();
         let second = guard.try_reserve("k", 0.30).unwrap().unwrap();
 
@@ -1208,7 +1206,7 @@ mod reservation_tests {
         let ledger = std::sync::Arc::new(crate::ledger::Ledger::open_in_memory().unwrap());
         guard.attach_ledger(std::sync::Arc::clone(&ledger));
         let guard = std::sync::Arc::new(guard);
-        let key_id = guard.durable_key_id_for("k");
+        let key_id = guard.durable_key_id_for("k").unwrap();
         let mut first = guard.try_reserve("k", 0.40).unwrap().unwrap();
         let second = guard.try_reserve("k", 0.30).unwrap().unwrap();
         first.mark_dispatched();

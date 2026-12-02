@@ -153,11 +153,21 @@ is converted to spend or reconciled by an operator. Inspect it and reconcile it
 after a crash:
 
 ```bash
-stoke ledger status             # per-key durable spend, open holds, estimates
+stoke ledger status             # full key IDs, durable spend, open holds, estimates
 stoke ledger reconcile <key_id> # charge a key's unresolved crash holds as real spend
 ```
 
-The ledger path follows the gateway's: `STOKE_LEDGER_PATH`, else `~/.stoke/ledger.db`. Unresolved holds keep counting against the key until reconciled — that is the documented "hard cap" crash semantics; Stoke never auto-forges forgiveness for money it may have spent.
+Stop **every gateway using the ledger** before reconciling, including older
+versions that do not participate in locking. Current gateways hold a shared
+lock, and reconciliation requires an exclusive lock. Keep the `<ledger>.lock`
+file in place; do not remove or replace it while any gateway or ledger command
+is running. Use the same database on a local filesystem, not hard-linked copies.
+
+The ledger path follows the gateway's: `STOKE_LEDGER_PATH`, else
+`~/.stoke/ledger.db`. Unresolved holds keep counting against the key until
+reconciled. Back up the entire ledger, including its installation salt: startup
+refuses an established ledger with a missing or invalid salt instead of
+assigning new IDs to its keys.
 
 ## Quickstart
 

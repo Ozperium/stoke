@@ -34,7 +34,7 @@ Core operations, each in a single SQLite transaction:
 | `release(key_id, amount)` | delete reservation rows up to amount (hold given back) |
 | `snapshot(key_id)` | durable spend + open reservations |
 | `list_unresolved()` | keys with open reservations (operator reconciliation) |
-| `operator_reconcile` | delete or charge an unresolved reservation after a crash |
+| `operator_reconcile` | with exclusive offline access, charge the key's unresolved reservations after a crash |
 | `reset_period(key_id)` | zero the spend row (operator-initiated only) |
 
 ### 2. Crash semantics: "hard" means fail-closed, not auto-forgiven
@@ -50,6 +50,11 @@ Core operations, each in a single SQLite transaction:
 - The operator reconciles unresolved holds explicitly (CLI `stoke ledger
   reconcile`). Without reconciliation, an over-cap key keeps refusing — that is
   the documented meaning of "hard cap".
+- Reconciliation requires all gateways sharing the ledger to be stopped. Current
+  gateways share an OS lock on the canonical ledger's `.lock` sidecar from boot
+  until the ledger closes. Reconciliation takes that lock exclusively before
+  opening SQLite. Older gateways do not participate; stop them too. Do not
+  delete or replace the lock file during use, or use hard-linked ledger paths.
 
 **Documented claim boundary:** with this design Stoke may say "durable
 gateway-enforced cap" and must always state the crash semantics next to it
@@ -59,13 +64,12 @@ without that description.
 
 ### 3. Keys are identified by `key_id`, never by raw secret
 
-The ledger stores only the key **id**. Raw secrets never touch the database:
-not in spend rows, not in reservation rows, not in logs. Each configured
-`[[keys]]` policy has a stable `id`; changing the secret while keeping the `id`
-preserves spend. A key policy without `id` derives a stable id from a keyed
-hash (HMAC-SHA-256 with a per-installation random salt stored in the DB, never
-the secret itself) so spend survives config reordering and secret rotation even
-when the operator never named the key.
+The ledger stores only the key **id**, not the raw secret. To preserve
+existing rows, the ID is the hex encoding of SHA-256 over the stored
+32-byte installation salt followed by the key bytes. It survives restart and
+config reordering for the same key and ledger. Rotating a secret changes its
+ID; this version has no configured ID to carry spend across rotations.
+Startup validates the salt before serving, and only a new ledger seeds a salt.
 
 ### 4. Fail-closed on storage failure
 
@@ -79,9 +83,10 @@ ledger status so operators see the refusal cause.
 
 Restart must not bypass the other enforcement mechanisms:
 
-- **Rate limit:** the rolling window stores timestamps; the durable ledger
-  stores the count within the trailing 60s bucket (per `key_id`). In-flight
-  requests at crash time are lost — accepted, conservative.
+- **Rate limit:** the in-process rolling window stores timestamps; the ledger
+  persists the count for the current UTC epoch minute (per `key_id`). The
+  durable check includes the incoming request and allows the count to equal
+  the configured RPM. The rolling timestamps do not survive restart.
 - **Loop breaker:** an *active* block persists (expiry timestamp as a keyed
   row). Prompt history is keyed hashes + timestamps only — never raw prompts,
   never semantic embeddings (persisting embeddings is deferred pending a
@@ -125,7 +130,7 @@ Restart must not bypass the other enforcement mechanisms:
 
 1. spend survives a normal restart;
 2. SIGKILL after a durable reserve leaves the hold after restart;
-3. secret rotation with the same `key_id` preserves spend;
+3. reopening an existing ledger preserves valid derived IDs and their spend;
 4. corruption / read-only / full-disk paths fail closed;
 5. two concurrent reserves cannot cross the limit;
 6. the raw key never appears in the DB;

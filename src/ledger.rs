@@ -11,16 +11,27 @@
 //! committed total until the operator reconciles it. Auto-expiring holds is
 //! rejected — it re-opens the over-cap window after every crash.
 
-use std::path::Path;
+use std::fs::{File, OpenOptions, TryLockError};
+use std::path::{Path, PathBuf};
 
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use sha2::{Digest, Sha256};
 
 /// The ledger. One connection per gateway process; SQLite serializes writers.
 /// The Mutex<Connection> is read by every operation; the field-level "never
 /// read" lint is a false positive until all operations are exercised.
 #[allow(dead_code)]
 pub struct Ledger {
+    // Drop the SQLite connection before releasing the process lock.
     conn: std::sync::Mutex<Connection>,
+    install_salt: [u8; 32],
+    access: Option<(Access, File)>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Access {
+    Shared,
+    Reconcile,
 }
 
 /// A single unresolved reservation row (post-crash reconciliation input).
@@ -49,11 +60,50 @@ impl Ledger {
     /// Fails closed: an unusable path returns `Err` and the caller must refuse
     /// metered traffic rather than silently run without durable enforcement.
     pub fn open(path: &Path) -> Result<Self, String> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("ledger: cannot create {}: {e}", parent.display()))?;
+        Self::open_with_access(path, Access::Shared)
+    }
+
+    fn open_for_reconcile(path: &Path) -> Result<Self, String> {
+        Self::open_with_access(path, Access::Reconcile)
+    }
+
+    fn open_with_access(path: &Path, access: Access) -> Result<Self, String> {
+        let path = canonical_ledger_path(path, access)?;
+        let mut lock_path = path.as_os_str().to_os_string();
+        lock_path.push(".lock");
+        let lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .map_err(|e| format!("ledger: cannot open coordination lock: {e}"))?;
+        let locked = match access {
+            Access::Shared => lock.try_lock_shared(),
+            Access::Reconcile => lock.try_lock(),
+        };
+        match locked {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => {
+                let message = match access {
+                    Access::Shared => {
+                        "ledger: offline reconciliation in progress; try again after it exits"
+                    }
+                    Access::Reconcile => {
+                        "ledger: in use; stop every gateway using this ledger before reconciling"
+                    }
+                };
+                return Err(message.into());
+            }
+            Err(TryLockError::Error(e)) => {
+                return Err(format!("ledger: coordination lock failed: {e}"));
+            }
         }
-        let conn = Connection::open(path)
+        let mut flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE;
+        if access == Access::Shared {
+            flags |= rusqlite::OpenFlags::SQLITE_OPEN_CREATE;
+        }
+        let mut conn = Connection::open_with_flags(&path, flags)
             .map_err(|e| format!("ledger: cannot open {}: {e}", path.display()))?;
         // WAL keeps concurrent readers consistent with the single writer;
         // FULL gives the durable-reserve guarantee the ADR promises.
@@ -61,24 +111,37 @@ impl Ledger {
             .map_err(|e| format!("ledger: busy timeout: {e}"))?;
         let _ = conn.pragma_update(None, "journal_mode", "WAL");
         let _ = conn.pragma_update(None, "synchronous", "FULL");
-        Self::migrate(&conn)?;
+        let install_salt = Self::migrate(&mut conn)?;
         Ok(Self {
             conn: std::sync::Mutex::new(conn),
+            install_salt,
+            access: Some((access, lock)),
         })
     }
 
     /// Open over an in-memory database (tests).
     pub fn open_in_memory() -> Result<Self, String> {
-        let conn = Connection::open_in_memory()
+        let mut conn = Connection::open_in_memory()
             .map_err(|e| format!("ledger: cannot open memory db: {e}"))?;
-        Self::migrate(&conn)?;
+        let install_salt = Self::migrate(&mut conn)?;
         Ok(Self {
             conn: std::sync::Mutex::new(conn),
+            install_salt,
+            access: None,
         })
     }
 
-    fn migrate(conn: &Connection) -> Result<(), String> {
-        conn.execute_batch(
+    fn migrate(conn: &mut Connection) -> Result<[u8; 32], String> {
+        // Serialize first-open detection, seeding, and validation. Never
+        // replace a missing salt on an established DB: its rows would become
+        // unreachable under a different key identity.
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| format!("ledger: schema transaction: {e}"))?;
+        let fresh: bool = tx
+            .query_row("SELECT NOT EXISTS(SELECT 1 FROM sqlite_schema)", [], |r| r.get(0))
+            .map_err(|e| format!("ledger: schema check: {e}"))?;
+        tx.execute_batch(
             r#"
             CREATE TABLE IF NOT EXISTS spend (
                 key_id TEXT PRIMARY KEY,
@@ -108,29 +171,30 @@ impl Ledger {
             "#,
         )
         .map_err(|e| format!("ledger: schema: {e}"))?;
-        // Per-installation random salt for deriving key_ids from raw keys.
-        let has_salt: Option<i64> = conn
-            .query_row("SELECT 1 FROM install_salt WHERE id = 1", [], |r| r.get(0))
-            .optional()
-            .map_err(|e| format!("ledger: salt check: {e}"))?;
-        if has_salt.is_none() {
-            let salt = rand_bytes();
-            conn.execute(
-                "INSERT INTO install_salt (id, salt) VALUES (1, ?1)",
-                params![salt],
+        if fresh {
+            tx.execute(
+                "INSERT INTO install_salt (id, salt) VALUES (1, randomblob(32))",
+                [],
             )
             .map_err(|e| format!("ledger: salt seed: {e}"))?;
         }
-        Ok(())
+        let salt: Vec<u8> = tx
+            .query_row("SELECT salt FROM install_salt WHERE id = 1", [], |r| r.get(0))
+            .map_err(|e| format!("ledger: install salt read failed: {e}"))?;
+        let salt = salt
+            .try_into()
+            .map_err(|_| "ledger: install salt must be a 32-byte blob".to_string())?;
+        tx.commit().map_err(|e| format!("ledger: schema commit: {e}"))?;
+        Ok(salt)
     }
 
-    /// The per-installation salt used to derive stable key ids from secrets.
-    pub fn install_salt(&self) -> Result<Vec<u8>, String> {
-        let conn = self.conn.lock().unwrap();
-        conn.query_row("SELECT salt FROM install_salt WHERE id = 1", [], |r| {
-            r.get::<_, Vec<u8>>(0)
-        })
-        .map_err(|e| format!("ledger: salt read: {e}"))
+    /// Keep the deployed derivation so existing spend remains reachable.
+    /// The installation salt is validated before the ledger can be used.
+    pub fn key_id(&self, key: &str) -> String {
+        let mut hasher = Sha256::new();
+        hasher.update(self.install_salt);
+        hasher.update(key.as_bytes());
+        hex::encode(hasher.finalize())
     }
 
     /// Durable take-a-hold. Written BEFORE the provider call; survives crash.
@@ -421,13 +485,13 @@ impl Ledger {
             return Ok(out);
         }
         out.push_str(&format!(
-            "{:<20} {:>12} {:>12} {:>12}\n",
+            "{:<64} {:>12} {:>12} {:>12}\n",
             "key_id", "spend_usd", "held_usd", "estimated"
         ));
         for k in &keys {
             out.push_str(&format!(
-                "{:<20} {:>12.4} {:>12.4} {:>12.4}\n",
-                Self::short_id(&k.key_id),
+                "{:<64} {:>12.4} {:>12.4} {:>12.4}\n",
+                k.key_id,
                 k.spend_usd,
                 k.held_usd,
                 k.estimated_usd
@@ -436,18 +500,14 @@ impl Ledger {
         Ok(out)
     }
 
-    fn short_id(id: &str) -> String {
-        if id.len() <= 16 {
-            id.to_string()
-        } else {
-            format!("{}…", &id[..15])
-        }
-    }
 
     /// Operator reconciliation after a crash: count a key's unresolved holds
     /// as real spend (the request may have reached the provider before dying).
     /// Returns the reconciled total.
-    pub fn operator_reconcile(&self, key_id: &str) -> Result<f64, String> {
+    fn operator_reconcile(&self, key_id: &str) -> Result<f64, String> {
+        if !matches!(self.access.as_ref(), Some((Access::Reconcile, _))) {
+            return Err("ledger: reconciliation requires exclusive offline access".into());
+        }
         let mut conn = self.conn.lock().unwrap();
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -629,7 +689,7 @@ pub fn cli_main(args: &[String]) -> std::process::ExitCode {
                 eprintln!("usage: stoke ledger reconcile <key_id>");
                 return std::process::ExitCode::FAILURE;
             }
-            let ledger = match Ledger::open(&path) {
+            let ledger = match Ledger::open_for_reconcile(&path) {
                 Ok(l) => l,
                 Err(e) => {
                     eprintln!("ledger: cannot open {}: {e}", path.display());
@@ -653,7 +713,7 @@ pub fn cli_main(args: &[String]) -> std::process::ExitCode {
                  Usage: stoke ledger <command>\n\n\
                  Commands:\n  \
                    status                per-key durable spend, holds, and estimates\n  \
-                   reconcile <key_id>    charge a key's unresolved crash holds as real spend\n\n\
+                   reconcile <key_id>    charge a key's unresolved crash holds (gateways stopped)\n\n\
                  The ledger path follows the gateway's: STOKE_LEDGER_PATH, else ~/.stoke/ledger.db.\n\
                  Unresolved holds keep counting against the key until reconciled — that is\n\
                  the documented \"hard cap\" crash semantics, never auto-forgiven."
@@ -668,9 +728,9 @@ pub fn cli_main(args: &[String]) -> std::process::ExitCode {
 }
 
 /// Same resolution order the gateway uses at boot (src/main.rs).
-fn ledger_path() -> std::path::PathBuf {
+pub fn ledger_path() -> PathBuf {
     match std::env::var("STOKE_LEDGER_PATH") {
-        Ok(p) if !p.is_empty() => std::path::PathBuf::from(p),
+        Ok(p) if !p.is_empty() => PathBuf::from(p),
         _ => {
             let home = std::env::var("HOME").unwrap_or_default();
             std::path::Path::new(&home)
@@ -680,20 +740,29 @@ fn ledger_path() -> std::path::PathBuf {
     }
 }
 
-fn rand_bytes() -> [u8; 32] {
-    use sha2::{Digest, Sha256};
-    // Per-installation randomness: std has no RNG API, so seed from boot
-    // time + process identity + address-space layout, hashed. This salts the
-    // key-id derivation only; collision risk across installs is negligible.
-    let mut seed = Vec::new();
-    seed.extend_from_slice(&unix_now().to_le_bytes());
-    seed.extend_from_slice(&std::process::id().to_le_bytes());
-    let addr = &rand_bytes as *const _ as usize;
-    seed.extend_from_slice(&(addr as u64).to_le_bytes());
-    let digest = Sha256::digest(&seed);
-    let mut out = [0u8; 32];
-    out.copy_from_slice(&digest);
-    out
+fn canonical_ledger_path(path: &Path, access: Access) -> Result<PathBuf, String> {
+    let path_error = |e| format!("ledger: cannot resolve {}: {e}", path.display());
+    match path.canonicalize() {
+        Ok(path) => return Ok(path),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && access == Access::Shared => {}
+        Err(e) => return Err(path_error(e)),
+    }
+    let name = path
+        .file_name()
+        .ok_or_else(|| "ledger: missing database filename".to_string())?;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    std::fs::create_dir_all(parent).map_err(path_error)?;
+    // Resolve an alias before opening SQLite. A dangling symlink is an error.
+    match path.symlink_metadata() {
+        Ok(_) => path.canonicalize().map_err(path_error),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            Ok(parent.canonicalize().map_err(path_error)?.join(name))
+        }
+        Err(e) => Err(path_error(e)),
+    }
 }
 
 #[cfg(test)]
@@ -782,7 +851,7 @@ mod tests {
         }
         {
             // "Restart": a fresh Ledger over the same file.
-            let ledger = Ledger::open(&path).unwrap();
+            let ledger = Ledger::open_for_reconcile(&path).unwrap();
             assert_eq!(ledger.held("k1").unwrap(), 0.10);
             // Reconciliation charges it and clears the hold.
             let charged = ledger.operator_reconcile("k1").unwrap();
@@ -859,16 +928,92 @@ mod tests {
     }
 
     #[test]
-    fn install_salt_is_stable_across_reopen() {
+    fn durable_key_id_is_stable_across_reopen_and_compatible_with_existing_rows() {
         let dir = std::env::temp_dir().join(format!(
             "stoke-ledger-salt-{}",
             std::process::id()
         ));
         let path = dir.join("ledger.db");
         let _ = std::fs::remove_dir_all(&dir);
-        let salt = Ledger::open(&path).unwrap().install_salt().unwrap();
-        let again = Ledger::open(&path).unwrap().install_salt().unwrap();
-        assert_eq!(salt, again);
+        let ledger = Ledger::open(&path).unwrap();
+        let key = "fixture-key";
+        let old_id = hex::encode(Sha256::digest(
+            [ledger.install_salt.as_slice(), key.as_bytes()].concat(),
+        ));
+        assert_eq!(ledger.key_id(key), old_id);
+        assert_ne!(ledger.key_id(key), ledger.key_id("other-fixture-key"));
+        let other_installation = l();
+        assert_ne!(ledger.key_id(key), other_installation.key_id(key));
+        ledger.reserve(&old_id, 0.25).unwrap();
+        assert!(ledger.status_text().unwrap().contains(&old_id));
+        drop(ledger);
+        let reopened = Ledger::open(&path).unwrap();
+        assert_eq!(reopened.key_id(key), old_id);
+        assert_eq!(reopened.held(&reopened.key_id(key)).unwrap(), 0.25);
+        drop(reopened);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn existing_ledger_with_missing_or_invalid_salt_cannot_open() {
+        let dir = std::env::temp_dir().join(format!("stoke-ledger-bad-salt-{}", std::process::id()));
+        let path = dir.join("ledger.db");
+        let _ = std::fs::remove_dir_all(&dir);
+        for change in [
+            "DELETE FROM install_salt",
+            "DROP TABLE install_salt",
+            "UPDATE install_salt SET salt = X'00'",
+            "UPDATE install_salt SET salt = 'not a blob'",
+        ] {
+            let ledger = Ledger::open(&path).unwrap();
+            ledger.reserve("k", 0.25).unwrap();
+            drop(ledger);
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(change).unwrap();
+            drop(conn);
+
+            assert!(Ledger::open(&path).is_err(), "opened after {change}");
+            let conn = Connection::open(&path).unwrap();
+            let held: f64 = conn
+                .query_row("SELECT SUM(amount_usd) FROM reservations", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(held, 0.25);
+            drop(conn);
+            std::fs::remove_file(&path).unwrap();
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reconcile_requires_exclusive_ledger_access() {
+        let dir = std::env::temp_dir().join(format!("stoke-ledger-exclusive-{}", std::process::id()));
+        let path = dir.join("ledger.db");
+        let _ = std::fs::remove_dir_all(&dir);
+        let gateway = Ledger::open(&path).unwrap();
+        let second_gateway = Ledger::open(&path).unwrap();
+        gateway.reserve("k", 0.25).unwrap();
+        assert!(gateway.operator_reconcile("k").is_err());
+        assert!(matches!(Ledger::open_for_reconcile(&path), Err(e) if e.contains("in use")));
+        #[cfg(unix)]
+        {
+            let alias = dir.join("ledger-alias.db");
+            std::os::unix::fs::symlink(&path, &alias).unwrap();
+            assert!(matches!(Ledger::open_for_reconcile(&alias), Err(e) if e.contains("in use")));
+        }
+        assert_eq!(gateway.held("k").unwrap(), 0.25);
+        assert_eq!(gateway.spend("k").unwrap(), 0.0);
+        drop(gateway);
+        assert!(Ledger::open_for_reconcile(&path).is_err());
+        drop(second_gateway);
+        let offline = Ledger::open_for_reconcile(&path).unwrap();
+        assert!(matches!(Ledger::open(&path), Err(e) if e.contains("reconciliation in progress")));
+        assert_eq!(offline.operator_reconcile("k").unwrap(), 0.25);
+        assert_eq!(offline.operator_reconcile("k").unwrap(), 0.0);
+        drop(offline);
+        let gateway = Ledger::open(&path).unwrap();
+        assert_eq!(gateway.held("k").unwrap(), 0.0);
+        assert_eq!(gateway.spend("k").unwrap(), 0.25);
+        drop(gateway);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
