@@ -165,7 +165,9 @@ is running. Use the same database on a local filesystem, not hard-linked copies.
 
 The ledger path follows the gateway's: `STOKE_LEDGER_PATH`, else
 `~/.stoke/ledger.db`. Unresolved holds keep counting against the key until
-reconciled. Back up the entire ledger, including its installation salt: startup
+reconciled. Back up the entire ledger, including its installation salt. Stoke
+initializes a newly created ledger file only; it will not initialize an existing
+empty file or silently replace an invalid configured path. Startup
 refuses an established ledger with a missing or invalid salt instead of
 assigning new IDs to its keys.
 

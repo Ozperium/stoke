@@ -257,7 +257,7 @@ async fn main() {
     // Durable ledger (ADR 0001): spend, holds, rate window, and loop blocks
     // survive restart and crash. Unusable storage fails closed at boot — a
     // gateway that cannot persist its ledger must not pretend to enforce.
-    let ledger = match ledger::Ledger::open(&ledger::ledger_path()) {
+    let ledger = match ledger::ledger_path().and_then(|path| ledger::Ledger::open(&path)) {
         Ok(l) => l,
         Err(e) => {
             tracing::error!("{e}");

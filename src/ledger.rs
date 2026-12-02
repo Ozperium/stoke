@@ -99,11 +99,19 @@ impl Ledger {
                 return Err(format!("ledger: coordination lock failed: {e}"));
             }
         }
-        let mut flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE;
-        if access == Access::Shared {
-            flags |= rusqlite::OpenFlags::SQLITE_OPEN_CREATE;
-        }
-        let mut conn = Connection::open_with_flags(&path, flags)
+        // Only the opener that atomically creates a new file may seed its
+        // identity. An empty schema in a pre-existing file is not proof of a
+        // fresh ledger. A competing first startup can fail closed and retry.
+        let fresh = if access == Access::Shared {
+            match OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(_) => true,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => false,
+                Err(e) => return Err(format!("ledger: cannot create {}: {e}", path.display())),
+            }
+        } else {
+            false
+        };
+        let mut conn = Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
             .map_err(|e| format!("ledger: cannot open {}: {e}", path.display()))?;
         // WAL keeps concurrent readers consistent with the single writer;
         // FULL gives the durable-reserve guarantee the ADR promises.
@@ -111,7 +119,7 @@ impl Ledger {
             .map_err(|e| format!("ledger: busy timeout: {e}"))?;
         let _ = conn.pragma_update(None, "journal_mode", "WAL");
         let _ = conn.pragma_update(None, "synchronous", "FULL");
-        let install_salt = Self::migrate(&mut conn)?;
+        let install_salt = Self::migrate(&mut conn, fresh)?;
         Ok(Self {
             conn: std::sync::Mutex::new(conn),
             install_salt,
@@ -123,7 +131,7 @@ impl Ledger {
     pub fn open_in_memory() -> Result<Self, String> {
         let mut conn = Connection::open_in_memory()
             .map_err(|e| format!("ledger: cannot open memory db: {e}"))?;
-        let install_salt = Self::migrate(&mut conn)?;
+        let install_salt = Self::migrate(&mut conn, true)?;
         Ok(Self {
             conn: std::sync::Mutex::new(conn),
             install_salt,
@@ -131,16 +139,12 @@ impl Ledger {
         })
     }
 
-    fn migrate(conn: &mut Connection) -> Result<[u8; 32], String> {
-        // Serialize first-open detection, seeding, and validation. Never
-        // replace a missing salt on an established DB: its rows would become
-        // unreachable under a different key identity.
+    fn migrate(conn: &mut Connection, fresh: bool) -> Result<[u8; 32], String> {
+        // Serialize seeding and validation. Never replace a missing salt on
+        // an existing database; its rows could have a different identity.
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|e| format!("ledger: schema transaction: {e}"))?;
-        let fresh: bool = tx
-            .query_row("SELECT NOT EXISTS(SELECT 1 FROM sqlite_schema)", [], |r| r.get(0))
-            .map_err(|e| format!("ledger: schema check: {e}"))?;
         tx.execute_batch(
             r#"
             CREATE TABLE IF NOT EXISTS spend (
@@ -657,10 +661,10 @@ pub fn cli_main(args: &[String]) -> std::process::ExitCode {
     let path = ledger_path();
     match sub {
         "status" => {
-            let ledger = match Ledger::open(&path) {
+            let ledger = match path.and_then(|path| Ledger::open(&path)) {
                 Ok(l) => l,
                 Err(e) => {
-                    eprintln!("ledger: cannot open {}: {e}", path.display());
+                    eprintln!("{e}");
                     return std::process::ExitCode::FAILURE;
                 }
             };
@@ -689,10 +693,10 @@ pub fn cli_main(args: &[String]) -> std::process::ExitCode {
                 eprintln!("usage: stoke ledger reconcile <key_id>");
                 return std::process::ExitCode::FAILURE;
             }
-            let ledger = match Ledger::open_for_reconcile(&path) {
+            let ledger = match path.and_then(|path| Ledger::open_for_reconcile(&path)) {
                 Ok(l) => l,
                 Err(e) => {
-                    eprintln!("ledger: cannot open {}: {e}", path.display());
+                    eprintln!("{e}");
                     return std::process::ExitCode::FAILURE;
                 }
             };
@@ -728,14 +732,16 @@ pub fn cli_main(args: &[String]) -> std::process::ExitCode {
 }
 
 /// Same resolution order the gateway uses at boot (src/main.rs).
-pub fn ledger_path() -> PathBuf {
+pub fn ledger_path() -> Result<PathBuf, String> {
     match std::env::var("STOKE_LEDGER_PATH") {
-        Ok(p) if !p.is_empty() => PathBuf::from(p),
-        _ => {
-            let home = std::env::var("HOME").unwrap_or_default();
-            std::path::Path::new(&home)
+        Ok(p) if !p.is_empty() => Ok(PathBuf::from(p)),
+        Ok(_) | Err(std::env::VarError::NotPresent) => Ok(
+            PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
                 .join(".stoke")
-                .join("ledger.db")
+                .join("ledger.db"),
+        ),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            Err("ledger: STOKE_LEDGER_PATH must be valid UTF-8".into())
         }
     }
 }
@@ -981,6 +987,17 @@ mod tests {
             drop(conn);
             std::fs::remove_file(&path).unwrap();
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn existing_empty_database_is_not_a_new_ledger() {
+        let dir = std::env::temp_dir().join(format!("stoke-ledger-empty-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("ledger.db");
+        File::create(&path).unwrap();
+        assert!(Ledger::open(&path).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
