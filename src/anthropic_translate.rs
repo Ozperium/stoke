@@ -473,6 +473,7 @@ pub struct ResponsesStreamTranslator {
     input_tokens: u64,
     output_tokens: u64,
     used_tool: bool,
+    completed: bool,
     failed: Option<String>,
 }
 
@@ -489,6 +490,7 @@ impl ResponsesStreamTranslator {
             input_tokens: 0,
             output_tokens: 0,
             used_tool: false,
+            completed: false,
             failed: None,
         }
     }
@@ -504,7 +506,7 @@ impl ResponsesStreamTranslator {
     }
 
     pub fn feed_bytes(&mut self, bytes: &[u8]) -> Vec<String> {
-        if self.failed.is_some() {
+        if self.is_terminal() {
             return Vec::new();
         }
         let mut events = Vec::new();
@@ -566,7 +568,7 @@ impl ResponsesStreamTranslator {
                 if let Ok(value) = serde_json::from_str::<Value>(data) {
                     self.translate_event(&value, events);
                 }
-                if self.failed.is_some() {
+                if self.is_terminal() {
                     return false;
                 }
             }
@@ -574,14 +576,18 @@ impl ResponsesStreamTranslator {
         true
     }
 
-    pub fn finish_response(&self) -> Value {
+    pub fn is_terminal(&self) -> bool {
+        self.completed || self.failed.is_some()
+    }
+
+    pub fn finish_response(&self) -> Result<Value, &str> {
         if let Some(error) = &self.failed {
-            return json!({
-                "type": "error",
-                "error": {"type": "stream_error", "message": error},
-            });
+            return Err(error);
         }
-        json!({
+        if !self.completed {
+            return Err("Codex Responses stream ended before completion");
+        }
+        Ok(json!({
             "id": self.id,
             "type": "message",
             "role": "assistant",
@@ -593,7 +599,7 @@ impl ResponsesStreamTranslator {
                 "input_tokens": self.input_tokens,
                 "output_tokens": self.output_tokens,
             }
-        })
+        }))
     }
 
     fn translate_event(&mut self, event: &Value, out: &mut Vec<String>) {
@@ -693,6 +699,7 @@ impl ResponsesStreamTranslator {
                 }
             }
             "response.completed" => {
+                self.completed = true;
                 self.start(out);
                 self.input_tokens = event
                     .pointer("/response/usage/input_tokens")
@@ -708,6 +715,9 @@ impl ResponsesStreamTranslator {
                     json!({"type":"message_delta","delta":{"stop_reason":if self.used_tool {"tool_use"} else {"end_turn"},"stop_sequence":Value::Null},"usage":{"output_tokens":self.output_tokens}}),
                 ));
                 out.push(sse_event("message_stop", json!({"type":"message_stop"})));
+            }
+            "response.failed" | "response.incomplete" | "error" => {
+                out.extend(self.fail("Codex Responses stream did not complete successfully"));
             }
             _ => {}
         }
@@ -952,7 +962,7 @@ impl StreamTranslator {
     /// multi-byte character split across chunk boundaries is not corrupted
     /// into U+FFFD replacement garbage mid-stream.
     pub fn feed_bytes(&mut self, bytes: &[u8]) -> Vec<String> {
-        if self.failed.is_some() {
+        if self.is_terminal() {
             return Vec::new();
         }
         let mut events = Vec::new();
@@ -980,7 +990,7 @@ impl StreamTranslator {
                 } else if let Ok(v) = serde_json::from_str::<Value>(payload) {
                     events.extend(self.on_chunk(&v));
                 }
-                if self.failed.is_some() {
+                if self.is_terminal() {
                     return events;
                 }
             }
@@ -991,6 +1001,18 @@ impl StreamTranslator {
         }
         self.partial.extend_from_slice(incoming);
         events
+    }
+
+    pub fn is_terminal(&self) -> bool {
+        self.finished || self.failed.is_some()
+    }
+
+    pub fn end_input(&mut self, reason: &str) -> Vec<String> {
+        if self.is_terminal() {
+            Vec::new()
+        } else {
+            self.fail(reason)
+        }
     }
 
     fn on_chunk(&mut self, v: &Value) -> Vec<String> {
@@ -1986,6 +2008,28 @@ mod tests {
     }
 
     #[test]
+    fn responses_without_completion_cannot_be_returned_as_a_message() {
+        let mut translator = ResponsesStreamTranslator::new("alias");
+        translator
+            .feed_bytes(b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"hello\"}\n\n");
+        assert!(translator.finish_response().is_err());
+    }
+
+    #[test]
+    fn responses_failure_is_terminal_even_if_completion_follows() {
+        for kind in ["response.failed", "response.incomplete", "error"] {
+            let mut translator = ResponsesStreamTranslator::new("alias");
+            let events = translator.feed_bytes(
+                format!("data: {{\"type\":\"{kind}\"}}\n\ndata: {{\"type\":\"response.completed\"}}\n\n")
+                    .as_bytes(),
+            );
+            assert_eq!(events.len(), 1, "{kind}");
+            assert_eq!(event_data(&events[0])["type"], "error", "{kind}");
+            assert!(translator.finish_response().is_err(), "{kind}");
+        }
+    }
+
+    #[test]
     fn responses_stream_becomes_legal_anthropic_text_sse() {
         let mut translator = ResponsesStreamTranslator::new("claude-stoke-codex--gpt-future");
         let mut events = translator.feed_bytes(
@@ -2005,7 +2049,7 @@ mod tests {
         assert!(joined.contains("\"text\":\"hello\""));
         assert!(joined.contains("\"stop_reason\":\"end_turn\""));
         assert!(joined.contains("event: message_stop"));
-        let response = translator.finish_response();
+        let response = translator.finish_response().unwrap();
         assert_eq!(response["content"][0]["text"], "hello");
         assert_eq!(response["usage"]["input_tokens"], 3);
     }
@@ -2029,7 +2073,7 @@ mod tests {
         assert!(joined.contains("\"type\":\"tool_use\""));
         assert!(joined.contains("\"partial_json\":\"{\\\"city"));
         assert!(joined.contains("\"stop_reason\":\"tool_use\""));
-        let response = translator.finish_response();
+        let response = translator.finish_response().unwrap();
         assert_eq!(response["content"][0]["type"], "tool_use");
         assert_eq!(response["content"][0]["input"]["city"], "Paris");
     }
@@ -2172,7 +2216,7 @@ mod tests {
         let events = translator.feed_bytes(input.as_bytes());
         assert!(!events.iter().any(|event| event.starts_with("event: error")));
         assert!(events.iter().any(|event| event.contains("message_stop")));
-        assert_eq!(translator.finish_response()["content"][0]["text"].as_str().unwrap().len(), 1_500);
+        assert_eq!(translator.finish_response().unwrap()["content"][0]["text"].as_str().unwrap().len(), 1_500);
         assert!(translator.partial.capacity() <= MAX_SSE_FRAME_BYTES);
     }
 

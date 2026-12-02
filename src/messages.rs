@@ -604,10 +604,9 @@ async fn forward_codex_messages(
         return (status, text).into_response();
     }
 
-    state.budget.record_receipt(true, 0.0);
-    let mut translator =
-        crate::anthropic_translate::ResponsesStreamTranslator::new(alias_model.to_string());
     if stream {
+        state.budget.record_receipt(true, 0.0);
+        let mut translator = crate::anthropic_translate::ResponsesStreamTranslator::new(alias_model);
         let output = response.bytes_stream().map(move |chunk| {
             chunk.map(|bytes| axum::body::Bytes::from(translator.feed_bytes(&bytes).concat()))
         });
@@ -623,29 +622,56 @@ async fn forward_codex_messages(
             .unwrap();
     }
 
-    let mut bytes = response.bytes_stream();
-    while let Some(chunk) = bytes.next().await {
-        match chunk {
-            Ok(chunk) => {
+    let output = buffer_codex_messages(response, alias_model, &provider.name).await;
+    if output.status().is_success() {
+        state.budget.record_receipt(true, 0.0);
+    }
+    output
+}
+
+async fn buffer_codex_messages(
+    mut response: reqwest::Response,
+    alias_model: &str,
+    provider_name: &str,
+) -> Response {
+    let mut translator = crate::anthropic_translate::ResponsesStreamTranslator::new(alias_model);
+    loop {
+        match response.chunk().await {
+            Ok(Some(chunk)) => {
                 translator.feed_bytes(&chunk);
+                if translator.is_terminal() {
+                    break;
+                }
             }
-            Err(error) => {
-                return (
+            Ok(None) => break,
+            Err(_) => {
+                return messages_error(
                     StatusCode::BAD_GATEWAY,
-                    format!("Codex Messages bridge stream failed: {error}"),
-                )
-                    .into_response()
+                    "api_error",
+                    "Codex Messages bridge stream read failed",
+                );
             }
         }
     }
-    let mut output = Json(translator.finish_response()).into_response();
+    let mut output = match translator.finish_response() {
+        Ok(body) => Json(body).into_response(),
+        Err(reason) => return messages_error(StatusCode::BAD_GATEWAY, "api_error", reason),
+    };
     if let Ok(value) = crate::responses::SUBSCRIPTION_BILLING_MODE.parse() {
         output.headers_mut().insert(BILLING_MODE_HEADER, value);
     }
-    if let Ok(value) = provider.name.parse() {
+    if let Ok(value) = provider_name.parse() {
         output.headers_mut().insert("x-stoke-node", value);
     }
     output
+}
+
+fn messages_error(status: StatusCode, kind: &str, message: &str) -> Response {
+    (status, Json(messages_error_body(kind, message))).into_response()
+}
+
+fn messages_error_body(kind: &str, message: &str) -> Value {
+    serde_json::json!({"type":"error", "error":{"type":kind, "message":message}})
 }
 
 pub(crate) fn load_codex_subscription_credential() -> Result<(String, String), String> {
@@ -1125,9 +1151,39 @@ async fn forward_once_subscription(
                 .into_response();
         }
     };
+    complete_claude_subscription(state, api_key, provider, model, req, resp, started).await
+}
+
+async fn complete_claude_subscription(
+    state: &AppState,
+    api_key: &str,
+    provider: &ProviderConfig,
+    model: &str,
+    req: &Value,
+    resp: reqwest::Response,
+    started: Instant,
+) -> Response {
     let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
     let content_type = resp.headers().get(CONTENT_TYPE).cloned();
-    let body = resp.bytes().await.unwrap_or_default();
+    let body = match resp.bytes().await {
+        Ok(body) => body,
+        Err(_) => {
+            record_metered_decision(
+                &state.dashboard,
+                provider,
+                crate::dashboard::Outcome::Failed,
+                model,
+                "Anthropic response body read failed",
+                0.0,
+                started.elapsed().as_millis() as u64,
+            );
+            return messages_error(
+                StatusCode::BAD_GATEWAY,
+                "api_error",
+                "Anthropic response body read failed",
+            );
+        }
+    };
     if !status.is_success() && subscription_limit_error(status, &body) {
         let fallback = subscription_fallback_response(state, api_key, model, req, false).await;
         let fallback_status =
@@ -1239,6 +1295,9 @@ async fn forward_once_openai(
     let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
     let body: Value = match resp.json().await {
         Ok(v) => v,
+        // A provider error may be plain text, or the body may not be readable.
+        // Its HTTP status remains authoritative either way.
+        Err(_) if !status.is_success() => Value::Null,
         Err(e) => {
             crate::record_decision(
                 state,
@@ -1310,11 +1369,28 @@ async fn forward_once_openai(
         cost_usd
     );
 
-    let out = match crate::anthropic_translate::translate_response(&body, model) {
-        translated => Json(translated).into_response(),
+    let body = if status.is_success() {
+        crate::anthropic_translate::translate_response(&body, model)
+    } else {
+        let kind = match status.as_u16() {
+            400 | 422 => "invalid_request_error",
+            401 => "authentication_error",
+            403 => "permission_error",
+            404 => "not_found_error",
+            413 => "request_too_large",
+            429 => "rate_limit_error",
+            529 => "overloaded_error",
+            _ => "api_error",
+        };
+        let default = format!("Provider returned HTTP {}", status.as_u16());
+        let message = body
+            .pointer("/error/message")
+            .and_then(Value::as_str)
+            .filter(|message| !message.trim().is_empty())
+            .unwrap_or(&default);
+        messages_error_body(kind, message)
     };
-    let mut out = out;
-    *out.status_mut() = status;
+    let mut out = (status, Json(body)).into_response();
     if let Ok(v) = format!("{:.6}", cost_usd).parse() {
         out.headers_mut().insert("x-stoke-cost", v);
     }
@@ -1419,27 +1495,43 @@ async fn forward_stream_openai(
 
     // A priced local request may own a hold too. Meter the original OpenAI
     // usage before translation, and retain that hold for the stream lifetime.
-    let mut meter = (reservation.is_some() || crate::cost::global().is_metered(&provider.tier, &model)).then(|| AnthropicStreamMeter {
-        budget: state.budget.clone(),
-        api_key: api_key.to_string(),
-        model: model.to_string(),
-        usage: crate::sse::UsageScanner::new(crate::sse::Wire::OpenAi),
-        prompt_tokens_est: (extract_prompt_text(req).len() / 4) as u64,
-        _reservation: reservation,
-    });
-    let mut translator = crate::anthropic_translate::StreamTranslator::new(model);
-    let stream = resp.bytes_stream().flat_map(move |chunk| {
-        if let (Ok(bytes), Some(m)) = (&chunk, meter.as_mut()) { m.on_chunk(bytes); }
-        let events = match &chunk {
-            Ok(bytes) => translator.feed_bytes(bytes),
-            Err(_) => Vec::new(),
-        };
-        futures_util::stream::iter(
-            events
-                .into_iter()
-                .map(|event| Ok::<_, std::convert::Infallible>(axum::body::Bytes::from(event))),
-        )
-    });
+    let meter = (reservation.is_some() || crate::cost::global().is_metered(&provider.tier, model))
+        .then(|| AnthropicStreamMeter {
+            budget: state.budget.clone(),
+            api_key: api_key.to_string(),
+            model: model.to_string(),
+            usage: crate::sse::UsageScanner::new(crate::sse::Wire::OpenAi),
+            prompt_tokens_est: (extract_prompt_text(req).len() / 4) as u64,
+            _reservation: reservation,
+        });
+    let translator = crate::anthropic_translate::StreamTranslator::new(model);
+    let stream = futures_util::stream::unfold(
+        Some((resp, meter, translator)),
+        |state| async move {
+            let (mut response, mut meter, mut translator) = state?;
+            loop {
+                let events = match response.chunk().await {
+                    Ok(Some(bytes)) => {
+                        if let Some(meter) = meter.as_mut() {
+                            meter.on_chunk(&bytes);
+                        }
+                        translator.feed_bytes(&bytes)
+                    }
+                    Ok(None) => translator.end_input("Provider stream ended before [DONE]"),
+                    Err(_) => translator.end_input("Provider stream read failed before [DONE]"),
+                };
+                if !events.is_empty() {
+                    // Dropping the upstream and meter on the first terminal
+                    // event prevents a second terminal or an in-body retry.
+                    let state = (!translator.is_terminal()).then_some((response, meter, translator));
+                    return Some((
+                        Ok::<_, std::convert::Infallible>(axum::body::Bytes::from(events.concat())),
+                        state,
+                    ));
+                }
+            }
+        },
+    );
     Response::builder()
         .header("Content-Type", "text/event-stream")
         .header("Cache-Control", "no-cache")
@@ -1874,6 +1966,282 @@ mod tests {
     use super::*;
     use axum::http::HeaderValue;
     use serde_json::json;
+
+    fn protocol_state() -> AppState {
+        let config: crate::config::Config = toml::from_str("[server]\n").unwrap();
+        AppState {
+            nodes: Arc::new(crate::nodes::NodeRegistry::from_config(&config)),
+            plugins: Arc::new(crate::plugins::Plugins::new(config.plugins.clone())),
+            builtins: Arc::new(crate::builtins::Builtins::new(config.builtins.clone())),
+            config: Arc::new(config),
+            cache: Arc::new(crate::cache::ResponseCache::new(60, 0.9, false)),
+            coalescer: Arc::new(crate::coalescing::Coalescer::default()),
+            ttft: Arc::new(crate::ttft::TtftTracker::new()),
+            auth: Arc::new(crate::budget::Auth::new()),
+            budget: Arc::new(crate::budget::BudgetGuard::new()),
+            dashboard: Arc::new(crate::dashboard::Dashboard::new(8)),
+            demo_gate: Arc::default(),
+            subscription_token_resolver: default_subscription_token_resolver(),
+            #[cfg(feature = "js-plugins")]
+            js_plugins: Arc::new(crate::js_plugins::JsPlugins::load(&[]).unwrap()),
+        }
+    }
+
+    fn protocol_request(stream: bool) -> Value {
+        json!({"model":"fixture", "max_tokens":32, "stream":stream,
+              "messages":[{"role":"user","content":"hello"}]})
+    }
+
+    fn protocol_upstream(
+        status: &str,
+        content_type: &str,
+        body: &str,
+        missing_bytes: usize,
+    ) -> String {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let wire = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len() + missing_bytes
+        );
+        std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                .unwrap();
+            let mut reader = BufReader::new(&mut socket);
+            let mut length = 0;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                    break;
+                }
+                if let Some((name, value)) = line.split_once(':') {
+                    if name.eq_ignore_ascii_case("content-length") {
+                        length = value.trim().parse().unwrap();
+                    }
+                }
+            }
+            reader.read_exact(&mut vec![0; length]).unwrap();
+            socket.write_all(wire.as_bytes()).unwrap();
+        });
+        format!("http://{addr}")
+    }
+
+    async fn protocol_body(response: Response) -> axum::body::Bytes {
+        axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn protocol_buffered_codex_requires_terminal_success_at_http_boundary() {
+        let delta = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"hello\"}\n\n";
+        for (ending, missing_bytes, expected) in [
+            ("", 0, StatusCode::BAD_GATEWAY),
+            ("", 32, StatusCode::BAD_GATEWAY),
+            (
+                "data: {\"type\":\"response.failed\"}\n\n",
+                0,
+                StatusCode::BAD_GATEWAY,
+            ),
+            (
+                "data: {\"type\":\"response.completed\"}\n\n",
+                0,
+                StatusCode::OK,
+            ),
+        ] {
+            let url = protocol_upstream(
+                "200 OK",
+                "text/event-stream",
+                &format!("{delta}{ending}"),
+                missing_bytes,
+            );
+            let upstream = SHARED_CLIENT.get(url).send().await.unwrap();
+            let out = buffer_codex_messages(upstream, "alias", "codex-fixture").await;
+            assert_eq!(out.status(), expected);
+            assert_eq!(
+                out.headers().contains_key(BILLING_MODE_HEADER),
+                expected.is_success()
+            );
+            assert_eq!(
+                out.headers().contains_key("x-stoke-node"),
+                expected.is_success()
+            );
+            let body: Value = serde_json::from_slice(&protocol_body(out).await).unwrap();
+            if expected.is_success() {
+                assert_eq!(body["content"][0]["text"], "hello");
+            } else {
+                assert_eq!(body["type"], "error");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn protocol_chat_stream_requires_done_on_eof_and_read_failure() {
+        let state = protocol_state();
+        let mut provider =
+            fallback_provider("chat-fixture", "openai_compatible", "local", &["fixture"]);
+        let delta = "data: {\"choices\":[{\"delta\":{\"content\":\"hello\"},\"finish_reason\":\"stop\"}]}\n\n";
+        for (ending, missing_bytes, success) in [
+            ("", 0, false),
+            ("", 32, false),
+            ("data: [DONE]\n\n", 0, true),
+        ] {
+            provider.base_url = protocol_upstream(
+                "200 OK",
+                "text/event-stream",
+                &format!("{delta}{ending}"),
+                missing_bytes,
+            );
+            let out = forward_stream_openai(
+                &state,
+                "fixture",
+                &provider,
+                "fixture",
+                &protocol_request(true),
+                None,
+            )
+            .await;
+            assert_eq!(out.status(), StatusCode::OK);
+            let body = protocol_body(out).await;
+            let events = std::str::from_utf8(&body).unwrap();
+            assert!(events.contains("hello"));
+            assert_eq!(
+                events.matches("event: error\n").count(),
+                usize::from(!success)
+            );
+            assert_eq!(
+                events.matches("event: message_stop\n").count(),
+                usize::from(success)
+            );
+            assert_eq!(
+                events.matches("event: message_delta\n").count(),
+                usize::from(success)
+            );
+            if !success {
+                assert!(events
+                    .trim_end()
+                    .rsplit("\n\n")
+                    .next()
+                    .unwrap()
+                    .starts_with("event: error\n"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn protocol_claude_body_read_failure_is_not_empty_success() {
+        let state = protocol_state();
+        let provider = fallback_provider(
+            "claude-fixture",
+            "claude_subscription",
+            "cloud",
+            &["fixture"],
+        );
+        for (status, content_type, payload, missing_bytes, expected) in [
+            (
+                "200 OK",
+                "application/json",
+                "{}",
+                32,
+                StatusCode::BAD_GATEWAY,
+            ),
+            ("200 OK", "application/json", "{}", 0, StatusCode::OK),
+            (
+                "429 Too Many Requests",
+                "text/plain",
+                "busy",
+                0,
+                StatusCode::TOO_MANY_REQUESTS,
+            ),
+        ] {
+            let upstream = SHARED_CLIENT
+                .get(protocol_upstream(
+                    status,
+                    content_type,
+                    payload,
+                    missing_bytes,
+                ))
+                .send()
+                .await
+                .unwrap();
+            let out = complete_claude_subscription(
+                &state,
+                "fixture",
+                &provider,
+                "fixture",
+                &protocol_request(false),
+                upstream,
+                Instant::now(),
+            )
+            .await;
+            assert_eq!(out.status(), expected);
+            assert_eq!(out.headers()[CONTENT_TYPE], content_type);
+            assert_eq!(
+                out.headers().contains_key(BILLING_MODE_HEADER),
+                expected.is_success()
+            );
+            let body = protocol_body(out).await;
+            if expected == StatusCode::BAD_GATEWAY {
+                assert_eq!(
+                    serde_json::from_slice::<Value>(&body).unwrap()["type"],
+                    "error"
+                );
+            } else {
+                assert_eq!(body.as_ref(), payload.as_bytes());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn protocol_chat_json_preserves_error_status_without_a_success_envelope() {
+        let state = protocol_state();
+        let mut provider =
+            fallback_provider("chat-fixture", "openai_compatible", "local", &["fixture"]);
+        for (status, expected, content_type, body, kind, message) in [
+            (
+                "429 Too Many Requests",
+                StatusCode::TOO_MANY_REQUESTS,
+                "application/json",
+                r#"{"error":{"message":"Please slow down"}}"#,
+                "rate_limit_error",
+                Some("Please slow down"),
+            ),
+            (
+                "503 Service Unavailable",
+                StatusCode::SERVICE_UNAVAILABLE,
+                "text/plain",
+                "temporarily unavailable",
+                "api_error",
+                None,
+            ),
+        ] {
+            provider.base_url = protocol_upstream(status, content_type, body, 0);
+            let out = forward_once_openai(
+                &state,
+                "fixture",
+                &provider,
+                "fixture",
+                &protocol_request(false),
+                None,
+            )
+            .await;
+            assert_eq!(out.status(), expected);
+            assert_eq!(out.headers()[CONTENT_TYPE], "application/json");
+            assert_eq!(out.headers()["x-stoke-node"], "chat-fixture");
+            assert_eq!(out.headers()["x-stoke-cost"], "0.000000");
+            let out: Value = serde_json::from_slice(&protocol_body(out).await).unwrap();
+            assert_eq!(out["type"], "error");
+            assert_eq!(out["error"]["type"], kind);
+            let detail = out["error"]["message"].as_str().unwrap();
+            assert!(!detail.is_empty());
+            if let Some(message) = message {
+                assert_eq!(detail, message);
+            }
+        }
+    }
 
     #[test]
     fn subscription_limit_errors_are_matched_by_type_not_status_alone() {
