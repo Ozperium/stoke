@@ -735,11 +735,16 @@ pub fn cli_main(args: &[String]) -> std::process::ExitCode {
 pub fn ledger_path() -> Result<PathBuf, String> {
     match std::env::var("STOKE_LEDGER_PATH") {
         Ok(p) if !p.is_empty() => Ok(PathBuf::from(p)),
-        Ok(_) | Err(std::env::VarError::NotPresent) => Ok(
-            PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
-                .join(".stoke")
-                .join("ledger.db"),
-        ),
+        Ok(_) | Err(std::env::VarError::NotPresent) => {
+            let home = match std::env::var("HOME") {
+                Ok(home) => home,
+                Err(std::env::VarError::NotPresent) => String::new(),
+                Err(std::env::VarError::NotUnicode(_)) => {
+                    return Err("ledger: HOME is not valid UTF-8; set STOKE_LEDGER_PATH".into());
+                }
+            };
+            Ok(PathBuf::from(home).join(".stoke").join("ledger.db"))
+        }
         Err(std::env::VarError::NotUnicode(_)) => {
             Err("ledger: STOKE_LEDGER_PATH must be valid UTF-8".into())
         }
