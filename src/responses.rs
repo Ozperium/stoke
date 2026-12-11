@@ -178,7 +178,17 @@ pub async fn responses(
             return (StatusCode::BAD_REQUEST, error).into_response();
         }
         let replay_bound = state.config.pricing.responses_replay_context_tokens.get(&model).copied();
-        match crate::security::responses_input_bound(&body, replay_bound) {
+        let estimate = if crate::security::has_opaque_reasoning(&body) {
+            match crate::security::remembered_replay_bound(&model, &body) {
+                Some(bound) => Some(bound),
+                None => count_input_tokens(provider, &body)
+                    .await
+                    .map(|n| n.saturating_add(n / 20).saturating_add(64)),
+            }
+        } else {
+            None
+        };
+        match crate::security::responses_input_bound(&body, estimate, replay_bound) {
             Ok(bound) => bound,
             Err(error) => return (StatusCode::BAD_REQUEST, error).into_response(),
         }
@@ -295,6 +305,9 @@ pub async fn responses(
         }
     };
     let usage = crate::security::usage(response_body.get("usage"), "input_tokens", "output_tokens");
+    if status.is_success() && usage.is_some() && !subscription_bypasses_spend_accounting(provider) {
+        crate::security::remember_reasoning(&model, &response_body);
+    }
     // Dollar accounting only applies to metered providers. Subscription
     // traffic bills through the flat plan — no spend recorded, no dollar
     // header; it announces its billing mode instead.
@@ -379,7 +392,12 @@ struct ResponsesStreamMeter {
 impl Drop for ResponsesStreamMeter {
     fn drop(&mut self) {
         let (usage, measured) = match self.usage.usage() {
-            Some(usage) => (usage, true),
+            Some(usage) => {
+                if let Some(minted) = self.usage.completed_reasoning() {
+                    crate::security::remember_reasoning(&self.model, minted);
+                }
+                (usage, true)
+            }
             None => (
                 crate::sse::Usage {
                     prompt_tokens: self.prompt_tokens_est,
@@ -527,6 +545,41 @@ async fn forward_stream(
             with_headroom_status(output, headroom_status)
         }
     }
+}
+
+/// Size an encrypted-reasoning replay with the provider's billing-free
+/// input-token counter. Reached only after auth, loop, rate and exhausted-budget
+/// checks; any failure returns `None` and the full-context reserve applies.
+async fn count_input_tokens(provider: &ProviderConfig, body: &Value) -> Option<u64> {
+    if provider.is_subscription() {
+        return None;
+    }
+    let fields = [
+        "model",
+        "input",
+        "instructions",
+        "tools",
+        "tool_choice",
+        "parallel_tool_calls",
+        "reasoning",
+        "text",
+    ];
+    let request: serde_json::Map<String, Value> = fields
+        .iter()
+        .filter_map(|field| body.get(*field).map(|value| (field.to_string(), value.clone())))
+        .collect();
+    let response = (&*SHARED_CLIENT)
+        .post(format!("{}/input_tokens", responses_url(provider)))
+        .bearer_auth(provider.resolve_api_key())
+        .timeout(std::time::Duration::from_secs(10))
+        .json(&Value::Object(request))
+        .send()
+        .await
+        .ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    response.json::<Value>().await.ok()?.get("input_tokens")?.as_u64()
 }
 
 /// Build the upstream request for a regular (API-key) provider.

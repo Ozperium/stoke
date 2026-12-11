@@ -164,9 +164,10 @@ tier = "local"
 # input_per_1m = 3.00
 # output_per_1m = 15.00
 #
-# Capped native Responses can replay encrypted reasoning only when the
-# operator supplies the provider's full context limit for that model. Stoke
-# reserves that many input tokens for opaque replay, not the blob's length.
+# Capped native Responses size an encrypted reasoning replay from the
+# reasoning tokens billed when the item passed through Stoke, else from the
+# provider's free input-token count. Only when both are unavailable does Stoke
+# reserve the full context configured here; without it such a replay is refused.
 # [pricing.responses_replay_context_tokens]
 # "<the model id you send>" = 1000000
 

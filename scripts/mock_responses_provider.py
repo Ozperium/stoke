@@ -5,6 +5,22 @@ import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 capture_path = os.environ.get("CAPTURE_FILE")
+count_path = os.environ.get("COUNT_FILE")
+MINTED_REASONING_TOKENS = 40
+COUNTED_INPUT_TOKENS = 100
+
+
+def wants_reasoning(body):
+    return "reasoning.encrypted_content" in (body.get("include") or [])
+
+
+def with_reasoning(response, body):
+    # Distinct ciphertext per wire so both gateway paths are proven to record it.
+    if wants_reasoning(body):
+        sealed = "mock-sealed-stream" if body.get("stream") else "mock-sealed-json"
+        response["output"] = [{"type": "reasoning", "encrypted_content": sealed, "summary": []}] + response["output"]
+        response["usage"]["output_tokens_details"] = {"reasoning_tokens": MINTED_REASONING_TOKENS}
+    return response
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -19,6 +35,22 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         length = int(self.headers.get("content-length", "0"))
         body = json.loads(self.rfile.read(length) or b"{}")
+        if self.path == "/v1/responses/input_tokens":
+            sealed = [i.get("encrypted_content") for i in body.get("input") or [] if isinstance(i, dict)]
+            if count_path:
+                with open(count_path, "a", encoding="utf-8") as log:
+                    log.write(json.dumps({"authorization": self.headers.get("authorization"),
+                                          "keys": sorted(body)}) + "\n")
+            if "fixture-uncountable" in sealed:
+                self.send_error(503)
+                return
+            payload = json.dumps({"object": "response.input_tokens", "input_tokens": COUNTED_INPUT_TOKENS}).encode()
+            self.send_response(200)
+            self.send_header("content-type", "application/json")
+            self.send_header("content-length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+            return
         if capture_path:
             with open(capture_path, "w", encoding="utf-8") as capture:
                 json.dump({
@@ -92,7 +124,7 @@ class Handler(BaseHTTPRequestHandler):
                 }),
                 ("response.completed", {
                     "type": "response.completed",
-                    "response": {
+                    "response": with_reasoning({
                         "id": "resp_stream",
                         "object": "response",
                         "status": "completed",
@@ -105,7 +137,7 @@ class Handler(BaseHTTPRequestHandler):
                             "content": [{"type": "output_text", "text": "mock stream", "annotations": []}],
                         }],
                         "usage": {"input_tokens": 13, "output_tokens": 8, "total_tokens": 21},
-                    },
+                    }, body),
                 }),
             ]
             payload = "".join(
@@ -119,7 +151,7 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(payload)
             return
 
-        response = {
+        response = with_reasoning({
             "id": "resp_test",
             "object": "response",
             "status": "completed",
@@ -130,7 +162,7 @@ class Handler(BaseHTTPRequestHandler):
                 "content": [{"type": "output_text", "text": "mock response"}],
             }],
             "usage": {"input_tokens": 13, "output_tokens": 8, "total_tokens": 21},
-        }
+        }, body)
         payload = json.dumps(response).encode()
         self.send_response(200)
         self.send_header("content-type", "application/json")

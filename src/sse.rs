@@ -65,6 +65,9 @@ pub struct UsageScanner {
     frames: u64,
     /// A line exceeded MAX_PARTIAL_LINE and was dropped. Usage may have been in it.
     lost: bool,
+    /// Responses only: the completed response's encrypted reasoning items and
+    /// usage, for sizing a later replay of those items.
+    reasoning: Option<Value>,
 }
 
 impl UsageScanner {
@@ -78,6 +81,7 @@ impl UsageScanner {
             final_seen: false,
             frames: 0,
             lost: false,
+            reasoning: None,
         }
     }
 
@@ -196,6 +200,26 @@ impl UsageScanner {
             self.seen = true;
             self.final_seen = true;
         }
+        let items: Vec<Value> = v
+            .pointer("/response/output")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter(|item| item.get("type").and_then(Value::as_str) == Some("reasoning"))
+                    .filter_map(|item| item.get("encrypted_content").and_then(Value::as_str))
+                    .map(|sealed| serde_json::json!({"type": "reasoning", "encrypted_content": sealed}))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !items.is_empty() {
+            self.reasoning = Some(serde_json::json!({"output": items, "usage": usage}));
+        }
+    }
+
+    /// Encrypted reasoning items from `response.completed`, with that response's usage.
+    pub fn completed_reasoning(&self) -> Option<&Value> {
+        self.reasoning.as_ref()
     }
 
     /// The provider's FINAL usage report. `None` means nothing may be billed as
@@ -281,6 +305,20 @@ mod tests {
             "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":13,\"output_tokens\":8,\"total_tokens\":21}}}\n\n",
         ]);
         assert_eq!(s.usage(), Some(Usage { prompt_tokens: 13, completion_tokens: 8 }));
+    }
+
+    #[test]
+    fn responses_keeps_the_completed_reasoning_items_and_their_billed_count() {
+        let s = scan(Wire::Responses, &[
+            "data: {\"type\":\"response.completed\",\"response\":{\"output\":[{\"type\":\"reasoning\",\"encrypted_content\":\"sealed\",\"summary\":[]},{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"long answer\"}]}],\"usage\":{\"input_tokens\":5,\"output_tokens\":60,\"output_tokens_details\":{\"reasoning_tokens\":50}}}}\n\n",
+        ]);
+        let completed = s.completed_reasoning().expect("reasoning items kept");
+        assert_eq!(completed.pointer("/usage/output_tokens_details/reasoning_tokens"), Some(&serde_json::json!(50)));
+        assert_eq!(completed["output"], serde_json::json!([{"type": "reasoning", "encrypted_content": "sealed"}]));
+        let plain = scan(Wire::Responses, &[
+            "data: {\"type\":\"response.completed\",\"response\":{\"output\":[],\"usage\":{\"input_tokens\":5,\"output_tokens\":6}}}\n\n",
+        ]);
+        assert!(plain.completed_reasoning().is_none());
     }
 
     #[test]

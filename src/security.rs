@@ -241,27 +241,122 @@ pub fn input_bound(body: &Value) -> u64 {
         .saturating_add(messages.saturating_mul(64))
 }
 
-pub fn responses_input_bound(
-    body: &Value,
-    replay_context_tokens: Option<u64>,
-) -> Result<u64, &'static str> {
-    let opaque = body
-        .get("input")
+pub fn has_opaque_reasoning(body: &Value) -> bool {
+    body.get("input")
         .and_then(Value::as_array)
         .is_some_and(|items| {
             items
                 .iter()
                 .any(|item| item.get("type").and_then(Value::as_str) == Some("reasoning"))
-        });
-    if opaque {
-        // Encrypted content can expand to much more than its serialized length.
-        // Reserve the entire upstream context, not an estimate of the blob.
-        replay_context_tokens
-            .filter(|n| *n > 0)
+        })
+}
+
+/// `estimate` is a recorded or provider-counted input size for a replay. Without
+/// one, encrypted content can expand far beyond its serialized length, so the
+/// whole configured upstream context is reserved.
+pub fn responses_input_bound(
+    body: &Value,
+    estimate: Option<u64>,
+    replay_context_tokens: Option<u64>,
+) -> Result<u64, &'static str> {
+    if has_opaque_reasoning(body) {
+        estimate
+            .or(replay_context_tokens.filter(|n| *n > 0))
             .ok_or("finite-budget reasoning replay requires a configured upstream context bound")
     } else {
         Ok(input_bound(body))
     }
+}
+
+/// Reasoning tokens billed when each encrypted reasoning item was minted, keyed
+/// by model and ciphertext. Replaying an item is billed as roughly that many
+/// input tokens, so a remembered item needs no full-context reserve.
+struct ReasoningMemo {
+    tokens: std::collections::HashMap<String, u64>,
+    order: std::collections::VecDeque<String>,
+}
+
+const REASONING_MEMO_CAPACITY: usize = 4096;
+/// Per-item allowance over the minted count; measured replays add ~1 token.
+const REASONING_ITEM_MARGIN: u64 = 16;
+
+static REASONING_MEMO: once_cell::sync::Lazy<std::sync::Mutex<ReasoningMemo>> =
+    once_cell::sync::Lazy::new(|| {
+        std::sync::Mutex::new(ReasoningMemo {
+            tokens: std::collections::HashMap::new(),
+            order: std::collections::VecDeque::new(),
+        })
+    });
+
+fn reasoning_key(model: &str, ciphertext: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    hash.update(model.as_bytes());
+    hash.update([0]);
+    hash.update(ciphertext.as_bytes());
+    hex::encode(hash.finalize())
+}
+
+fn reasoning_ciphertexts(items: &Value) -> Vec<&str> {
+    items
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter(|item| item.get("type").and_then(Value::as_str) == Some("reasoning"))
+                .filter_map(|item| item.get("encrypted_content").and_then(Value::as_str))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Record the encrypted reasoning items of a completed upstream response.
+/// Each item is charged the response's whole reasoning count, which is
+/// conservative when a response carries several items.
+pub fn remember_reasoning(model: &str, response: &Value) {
+    let Some(tokens) = response
+        .pointer("/usage/output_tokens_details/reasoning_tokens")
+        .and_then(Value::as_u64)
+    else {
+        return;
+    };
+    let ciphertexts = response.get("output").map(reasoning_ciphertexts).unwrap_or_default();
+    let Ok(mut memo) = REASONING_MEMO.lock() else { return };
+    for ciphertext in ciphertexts {
+        let key = reasoning_key(model, ciphertext);
+        if memo.tokens.insert(key.clone(), tokens).is_none() {
+            memo.order.push_back(key);
+        }
+        while memo.order.len() > REASONING_MEMO_CAPACITY {
+            if let Some(old) = memo.order.pop_front() {
+                memo.tokens.remove(&old);
+            }
+        }
+    }
+}
+
+/// Input bound for a replay whose every encrypted item was minted through this
+/// gateway for `model`; `None` when any item is unknown.
+pub fn remembered_replay_bound(model: &str, body: &Value) -> Option<u64> {
+    let ciphertexts = body.get("input").map(reasoning_ciphertexts).unwrap_or_default();
+    let memo = REASONING_MEMO.lock().ok()?;
+    let mut replay = 0u64;
+    for ciphertext in &ciphertexts {
+        let tokens = *memo.tokens.get(&reasoning_key(model, ciphertext))?;
+        replay = replay.saturating_add(tokens).saturating_add(REASONING_ITEM_MARGIN);
+    }
+    drop(memo);
+    let mut stripped = body.clone();
+    if let Some(items) = stripped.get_mut("input").and_then(Value::as_array_mut) {
+        for item in items {
+            if item.get("type").and_then(Value::as_str) == Some("reasoning") {
+                if let Some(content) = item.get_mut("encrypted_content") {
+                    *content = Value::String(String::new());
+                }
+            }
+        }
+    }
+    Some(input_bound(&stripped).saturating_add(replay))
 }
 
 pub fn usage(body: Option<&Value>, input: &str, output: &str) -> Option<Value> {
@@ -403,13 +498,47 @@ mod responses_tests {
         let plain = json!({"input": [{"type": "message", "content": "fixture"}]});
         let replay =
             json!({"input": [{"type": "reasoning", "encrypted_content": "opaque", "summary": []}]});
-        assert_eq!(responses_input_bound(&plain, None), Ok(input_bound(&plain)));
-        assert!(responses_input_bound(&replay, None).is_err());
-        assert!(responses_input_bound(&replay, Some(0)).is_err());
+        assert_eq!(responses_input_bound(&plain, None, None), Ok(input_bound(&plain)));
+        assert!(responses_input_bound(&replay, None, None).is_err());
+        assert!(responses_input_bound(&replay, None, Some(0)).is_err());
         assert_eq!(
-            responses_input_bound(&replay, Some(1_000_000)),
+            responses_input_bound(&replay, None, Some(1_000_000)),
             Ok(1_000_000)
         );
+        // A recorded or provider-counted size replaces the full-context reserve.
+        assert_eq!(responses_input_bound(&replay, Some(700), Some(1_000_000)), Ok(700));
+        assert_eq!(responses_input_bound(&replay, Some(700), None), Ok(700));
+        assert_eq!(responses_input_bound(&plain, Some(7), None), Ok(input_bound(&plain)));
+    }
+
+    #[test]
+    fn remembered_replay_reserves_minted_reasoning_tokens() {
+        let minted = json!({
+            "output": [
+                {"type": "reasoning", "encrypted_content": "memo-blob-a", "summary": []},
+                {"type": "message", "content": [{"type": "output_text", "text": "x"}]}
+            ],
+            "usage": {"input_tokens": 9, "output_tokens": 710,
+                      "output_tokens_details": {"reasoning_tokens": 700}}
+        });
+        remember_reasoning("memo-model", &minted);
+        let replay = json!({"input": [
+            {"type": "message", "content": "q"},
+            {"type": "reasoning", "encrypted_content": "memo-blob-a", "summary": []}
+        ]});
+        let mut stripped = replay.clone();
+        stripped["input"][1]["encrypted_content"] = json!("");
+        assert_eq!(
+            remembered_replay_bound("memo-model", &replay),
+            Some(input_bound(&stripped) + 700 + 16)
+        );
+        // Ciphertext is sealed to its issuer and an unseen blob has no record.
+        assert_eq!(remembered_replay_bound("other-model", &replay), None);
+        let unseen = json!({"input": [
+            {"type": "reasoning", "encrypted_content": "memo-blob-a", "summary": []},
+            {"type": "reasoning", "encrypted_content": "memo-blob-unseen", "summary": []}
+        ]});
+        assert_eq!(remembered_replay_bound("memo-model", &unseen), None);
     }
 
     #[test]
