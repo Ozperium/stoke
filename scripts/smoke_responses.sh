@@ -36,9 +36,16 @@ tier = "cloud"
 input_per_1m = 1.0
 output_per_1m = 2.0
 
+[pricing.responses_replay_context_tokens]
+"gpt-test" = 900000
+
 [[keys]]
 key = "test-key"
 budget_usd = 1.0
+
+[[keys]]
+key = "tight-test-key"
+budget_usd = 0.001
 EOF
 
 CAPTURE_FILE="$TMP/capture.json" python3 "$ROOT/scripts/mock_responses_provider.py" "$PROVIDER_PORT" &
@@ -51,7 +58,7 @@ until curl -fsS "http://127.0.0.1:$PROVIDER_PORT/health" >/dev/null 2>&1; do
 done
 (
     cd "$TMP"
-    exec env STOKE_LEDGER_PATH="${TMP}/ledger.db" STOKE_API_KEYS=test-key OPENAI_API_KEY=upstream-key "$BIN" >"$TMP/stoke.log" 2>&1
+    exec env STOKE_LEDGER_PATH="${TMP}/ledger.db" STOKE_API_KEYS=test-key,tight-test-key OPENAI_API_KEY=upstream-key "$BIN" >"$TMP/stoke.log" 2>&1
 ) &
 STOKE_PID=$!
 
@@ -127,6 +134,27 @@ key = budget["keys"][0]
 expected = 2 * (13 * 1.0 + 8 * 2.0) / 1_000_000
 assert abs(key["spend_usd"] - expected) < 1e-9, (key, expected)
 assert abs(key["reserved_usd"]) < 1e-9, key
+PY
+
+# A replay needs the configured upstream context reserve even if the opaque
+# ciphertext is short. Denial must happen without touching the upstream.
+printf '%s\n' '{"model":"gpt-test","store":false,"stream":true,"max_output_tokens":512,"prompt_cache_key":"fixture-cache","include":["reasoning.encrypted_content"],"input":[{"type":"reasoning","encrypted_content":"fixture-opaque","summary":[]},{"type":"function_call_output","call_id":"call_fixture","output":"fixture-result"}]}' > "$TMP/replay.json"
+cp "$TMP/capture.json" "$TMP/capture-before-replay.json"
+status=$(curl -sS -o "$TMP/replay-denied.txt" -w '%{http_code}' \
+    -H 'authorization: Bearer tight-test-key' -H 'content-type: application/json' \
+    --data-binary "@$TMP/replay.json" "http://127.0.0.1:$STOKE_PORT/v1/responses")
+[ "$status" = 429 ]
+cmp "$TMP/capture.json" "$TMP/capture-before-replay.json"
+curl -fsSN -H 'authorization: Bearer test-key' -H 'content-type: application/json' \
+    --data-binary "@$TMP/replay.json" "http://127.0.0.1:$STOKE_PORT/v1/responses" > "$TMP/replay.txt"
+python3 - "$TMP/replay.json" "$TMP/capture.json" "$TMP/replay.txt" <<'PY'
+import json
+import sys
+
+expected = json.load(open(sys.argv[1]))
+capture = json.load(open(sys.argv[2]))
+assert capture["body"] == expected, capture
+assert "event: response.completed" in open(sys.argv[3]).read()
 PY
 
 # Subscription streaming uses a separate response builder and must disclose

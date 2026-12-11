@@ -163,11 +163,11 @@ pub async fn responses(
                 .into_response()
         }
     };
-    if crate::security::capped(&state.config, &api_key)
+    let capped_metered = crate::security::capped(&state.config, &api_key)
         && !subscription_bypasses_spend_accounting(provider)
         && crate::cost::global().is_metered(&provider.tier, &model)
-        && crate::cost::global().is_priced(&model)
-    {
+        && crate::cost::global().is_priced(&model);
+    let input_bound = if capped_metered {
         if let Err(error) = crate::security::normalize(
             &mut body,
             "max_output_tokens",
@@ -177,7 +177,14 @@ pub async fn responses(
         ) {
             return (StatusCode::BAD_REQUEST, error).into_response();
         }
-    }
+        let replay_bound = state.config.pricing.responses_replay_context_tokens.get(&model).copied();
+        match crate::security::responses_input_bound(&body, replay_bound) {
+            Ok(bound) => bound,
+            Err(error) => return (StatusCode::BAD_REQUEST, error).into_response(),
+        }
+    } else {
+        crate::security::input_bound(&body)
+    };
     // Price admission only gates metered dollar spend. A subscription provider
     // bills through the flat ChatGPT plan, so it is admitted without a price.
     if !subscription_bypasses_spend_accounting(provider) {
@@ -197,11 +204,7 @@ pub async fn responses(
     } else {
         match state.budget.try_reserve(
             &api_key,
-            crate::cost::global().max_cost(
-                &model,
-                crate::security::input_bound(&body),
-                max_output_tokens,
-            ) * copies as f64,
+            crate::cost::global().max_cost(&model, input_bound, max_output_tokens) * copies as f64,
         ) {
             Ok(reservation) => reservation,
             Err(reason) => return (StatusCode::TOO_MANY_REQUESTS, reason).into_response(),
@@ -314,11 +317,7 @@ pub async fn responses(
             } else if usage.is_some() {
                 cost
             } else {
-                crate::cost::global().max_cost(
-                    &model,
-                    crate::security::input_bound(&body),
-                    max_output_tokens,
-                ) * copies as f64
+                crate::cost::global().max_cost(&model, input_bound, max_output_tokens) * copies as f64
             },
             status.is_success() && usage.is_some(),
         ) {

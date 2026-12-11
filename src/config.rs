@@ -44,6 +44,9 @@ pub struct PricingConfig {
     /// `[pricing.models."<model>"] input_per_1m = .., output_per_1m = ..`
     #[serde(default)]
     pub models: HashMap<String, crate::cost::ModelPricing>,
+    /// Maximum upstream context size per model, required for capped encrypted Responses replay.
+    #[serde(default)]
+    pub responses_replay_context_tokens: HashMap<String, u64>,
     /// `"refuse"` (default) or `"free"`: what to do when a metered provider is
     /// asked for a model with no declared price.
     #[serde(default = "default_unpriced")]

@@ -106,19 +106,42 @@ pub fn normalize(
             "reasoning",
             "reasoning_effort",
         ];
-        if let Some(k) = obj.keys().find(|k| !allowed.contains(&k.as_str())) {
+        let responses = output_field == "max_output_tokens";
+        if responses {
+            if obj.get("include").is_some_and(|include| {
+                !include.as_array().is_some_and(|items| {
+                    items.is_empty()
+                        || (items.len() == 1 && items[0] == "reasoning.encrypted_content")
+                })
+            }) {
+                return Err(
+                    "only reasoning.encrypted_content can be included with a finite budget".into(),
+                );
+            }
+            if obj
+                .get("prompt_cache_key")
+                .is_some_and(|key| !key.is_string() && !key.is_null())
+            {
+                return Err("prompt_cache_key must be a string or null".into());
+            }
+        }
+        if let Some(k) = obj.keys().find(|k| {
+            !(allowed.contains(&k.as_str())
+                || (responses && matches!(k.as_str(), "include" | "prompt_cache_key")))
+        }) {
             return Err(format!(
                 "field '{k}' has no supported finite-budget billing bound"
             ));
         }
-        fn text_only(v: &Value) -> bool {
+        fn text_only(v: &Value, responses: bool) -> bool {
             match v {
-                Value::Array(a) => a.iter().all(text_only),
+                Value::Array(a) => a.iter().all(|item| text_only(item, responses)),
                 Value::Object(o) => {
                     if o.contains_key("image_url")
                         || o.contains_key("file_id")
                         || o.contains_key("file_url")
                         || o.contains_key("source")
+                        || (responses && o.contains_key("prompt_cache_breakpoint"))
                     {
                         return false;
                     }
@@ -142,14 +165,35 @@ pub fn normalize(
                         }
                     }
                     o.iter().all(|(k, v)| {
-                        matches!(k.as_str(), "parameters" | "input_schema" | "schema" | "metadata")
-                            || text_only(v)
+                        matches!(
+                            k.as_str(),
+                            "parameters" | "input_schema" | "schema" | "metadata"
+                        ) || text_only(v, responses)
                     })
                 }
                 _ => true,
             }
         }
-        if !text_only(body) {
+        let stateless = obj.get("store") == Some(&Value::Bool(false));
+        let bounded_text = if responses {
+            obj.iter().all(|(field, value)| {
+                if field == "input" {
+                    if let Some(items) = value.as_array() {
+                        return items.iter().all(|item| {
+                            if item.get("type").and_then(Value::as_str) == Some("reasoning") {
+                                stateless && bounded_reasoning_item(item)
+                            } else {
+                                text_only(item, true)
+                            }
+                        });
+                    }
+                }
+                field == "metadata" || text_only(value, true)
+            })
+        } else {
+            text_only(body, false)
+        };
+        if !bounded_text {
             return Err(
                 "media, remote content and hosted tools are unsupported with a finite budget"
                     .into(),
@@ -157,6 +201,29 @@ pub fn normalize(
         }
     }
     Ok((output, copies))
+}
+
+fn bounded_reasoning_item(item: &Value) -> bool {
+    item.as_object().is_some_and(|fields| {
+        fields.len() == 3
+            && fields
+                .get("encrypted_content")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.is_empty())
+            && fields
+                .get("summary")
+                .and_then(Value::as_array)
+                .is_some_and(|parts| {
+                    parts.iter().all(|part| {
+                        part.as_object().is_some_and(|fields| {
+                            fields.len() == 2
+                                && fields.get("type").and_then(Value::as_str)
+                                    == Some("summary_text")
+                                && fields.get("text").is_some_and(Value::is_string)
+                        })
+                    })
+                })
+    })
 }
 
 /// UTF-8 bytes bound text tokens conservatively, including serialized tools,
@@ -172,6 +239,29 @@ pub fn input_bound(body: &Value) -> u64 {
     bytes
         .saturating_add(256)
         .saturating_add(messages.saturating_mul(64))
+}
+
+pub fn responses_input_bound(
+    body: &Value,
+    replay_context_tokens: Option<u64>,
+) -> Result<u64, &'static str> {
+    let opaque = body
+        .get("input")
+        .and_then(Value::as_array)
+        .is_some_and(|items| {
+            items
+                .iter()
+                .any(|item| item.get("type").and_then(Value::as_str) == Some("reasoning"))
+        });
+    if opaque {
+        // Encrypted content can expand to much more than its serialized length.
+        // Reserve the entire upstream context, not an estimate of the blob.
+        replay_context_tokens
+            .filter(|n| *n > 0)
+            .ok_or("finite-budget reasoning replay requires a configured upstream context bound")
+    } else {
+        Ok(input_bound(body))
+    }
 }
 
 pub fn usage(body: Option<&Value>, input: &str, output: &str) -> Option<Value> {
@@ -273,4 +363,78 @@ pub async fn post_response(
         }
     }
     Ok(response)
+}
+
+#[cfg(test)]
+mod responses_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn capped_responses_preserves_stateless_reasoning_and_function_output() {
+        let mut body = json!({
+            "model": "fixture", "store": false, "stream": true, "max_output_tokens": 512,
+            "include": ["reasoning.encrypted_content"], "prompt_cache_key": "fixture-key",
+            "reasoning": {"effort": "low", "summary": "auto"},
+            "input": [
+                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]},
+                {"type": "reasoning", "encrypted_content": "provider-sealed-fixture",
+                 "summary": [{"type": "summary_text", "text": "fixture"}]},
+                {"type": "function_call", "name": "fixture", "arguments": "{}", "call_id": "call_fixture"},
+                {"type": "function_call_output", "call_id": "call_fixture", "output": "fixture output"}
+            ],
+            "tools": [{"type": "function", "name": "fixture", "parameters": {"type": "object"}}]
+        });
+        let expected = body.clone();
+        assert_eq!(
+            normalize(&mut body, "max_output_tokens", 100, 1, true),
+            Ok((512, 1))
+        );
+        assert_eq!(body, expected);
+        let mut empty = json!({"input": "hi", "include": [], "prompt_cache_key": "fixture"});
+        assert_eq!(
+            normalize(&mut empty, "max_output_tokens", 100, 1, true),
+            Ok((100, 1))
+        );
+    }
+
+    #[test]
+    fn reasoning_replay_reserves_the_configured_provider_bound() {
+        let plain = json!({"input": [{"type": "message", "content": "fixture"}]});
+        let replay =
+            json!({"input": [{"type": "reasoning", "encrypted_content": "opaque", "summary": []}]});
+        assert_eq!(responses_input_bound(&plain, None), Ok(input_bound(&plain)));
+        assert!(responses_input_bound(&replay, None).is_err());
+        assert!(responses_input_bound(&replay, Some(0)).is_err());
+        assert_eq!(
+            responses_input_bound(&replay, Some(1_000_000)),
+            Ok(1_000_000)
+        );
+    }
+
+    #[test]
+    fn capped_responses_keeps_other_billable_features_closed() {
+        for mut request in [
+            json!({"input": "hi", "include": ["web_search_call.results"]}),
+            json!({"input": "hi", "include": ["reasoning.encrypted_content", "reasoning.encrypted_content"]}),
+            json!({"input": "hi", "include": "reasoning.encrypted_content"}),
+            json!({"input": "hi", "prompt_cache_key": {"type": "web_search"}}),
+            json!({"input": "hi", "prompt_cache_retention": "24h"}),
+            json!({"input": [{"type": "message", "content": [{"type": "input_text", "text": "hi", "prompt_cache_breakpoint": {"ttl": "12h"}}]}]}),
+            json!({"input": "hi", "previous_response_id": "resp_hidden"}),
+            json!({"input": "hi", "tools": [{"type": "web_search"}]}),
+            json!({"input": [{"type": "message", "content": [{"type": "input_image", "image_url": "https://example.test/a"}]}]}),
+            json!({"store": true, "input": [{"type": "reasoning", "encrypted_content": "blob", "summary": []}]}),
+            json!({"store": false, "input": [{"type": "reasoning", "encrypted_content": "blob", "summary": [], "id": "rs_hidden"}]}),
+            json!({"store": false, "input": [{"type": "reasoning", "encrypted_content": "blob", "summary": [{"type": "input_file", "file_id": "file_hidden"}]}]}),
+            json!({"store": false, "input": [{"type": "message", "content": [{"type": "reasoning", "encrypted_content": "blob", "summary": []}]}]}),
+        ] {
+            assert!(
+                normalize(&mut request, "max_output_tokens", 100, 1, true).is_err(),
+                "{request}"
+            );
+        }
+        let mut chat = json!({"messages": [], "include": ["reasoning.encrypted_content"]});
+        assert!(normalize(&mut chat, "max_tokens", 100, 1, true).is_err());
+    }
 }
