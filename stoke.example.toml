@@ -197,6 +197,47 @@ tier = "local"
 # budget_usd = 20.0           # hard cap; 429 once cumulative spend reaches it
 # rate_limit_rpm = 60         # sliding 60s window
 
+# Optional key fields (all default off; see docs/audio.md):
+# app = "zoe"                 # bind to [apps.zoe] allowlists/aliases/limits
+# scopes = ["audio.transcribe", "audio.speech"]  # omitted = text endpoints only;
+#                             # when set, exactly these ("text" re-enables chat etc.)
+# expires_at = "2027-01-15T00:00:00Z"  # rotation: rejected (401) from then on, no restart
+# max_concurrent = 2          # audio requests in flight for this key
+# audio_seconds_per_day = 3600
+
+# ─── Native audio (/v1/audio/transcriptions, /v1/audio/speech) ───
+# Audio is held in memory only, never logged/cached/hashed; hooks never run.
+# [apps.zoe]
+# transcriptions = ["<stt-model-id>", "<local-whisper-id>"]  # allowlist
+# speech = ["<tts-model-id>"]
+# rate_limit_rpm = 60
+# max_concurrent = 4
+# audio_seconds_per_day = 7200
+# [apps.zoe.transcription_aliases]
+# "zoe-stt" = "<stt-model-id>"   # switch models here without redeploying the client
+# [apps.zoe.speech_aliases]
+# "zoe-tts" = "<tts-model-id>"
+#
+# [audio.transcriptions]
+# max_upload_bytes = 25000000    # whole multipart body; 413 before any provider call
+# timeout_secs = 120             # total upstream timeout
+# allowed_tiers = []             # e.g. ["local"] to keep audio on owned hardware
+# audit_log = false              # metadata-only JSONL to [builtins.audit_log] path
+# max_audio_seconds = 1500       # budget-hold sizing
+# assumed_bytes_per_second = 2000
+# [audio.speech]
+# max_body_bytes = 8192
+# max_input_chars = 4096
+# first_byte_timeout_secs = 60
+#
+# [pricing.audio."<stt-model-id>"]
+# audio_input_per_1m = 6.0       # USD per 1M audio input tokens
+# input_per_1m = 2.5             # text input tokens
+# output_per_1m = 10.0           # transcript (or speech audio) output tokens
+# per_minute = 0.006             # when the provider reports only a duration
+# [pricing.audio."<tts-model-id>"]
+# per_1m_chars = 15.0            # when speech returns no usage
+
 # RouteProfile budget_usd/rate_limit are unsupported and must remain zero.
 # Migrate route spend/rate enforcement to [[keys]] above; allowed_tiers remains supported.
 # Global webhook/JS policy hooks require Chat Completions. Native Messages,
