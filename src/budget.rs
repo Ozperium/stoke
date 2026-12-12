@@ -755,6 +755,9 @@ pub struct Auth {
     /// Checked on every request, so a rotated key stops working at its expiry
     /// without a restart. Keys without an entry never expire.
     expiries: RwLock<HashMap<String, i64>>,
+    /// Runtime-managed keys (`managed.rs`), checked after the static list.
+    /// Revocation and expiry take effect on the next request.
+    managed: std::sync::OnceLock<Arc<crate::managed::ManagedStore>>,
 }
 
 impl Auth {
@@ -769,7 +772,36 @@ impl Auth {
         Self {
             keys: RwLock::new(keys),
             expiries: RwLock::new(HashMap::new()),
+            managed: std::sync::OnceLock::new(),
         }
+    }
+
+    /// Accept active runtime-managed keys in addition to the static ones.
+    pub fn attach_managed(&self, store: Arc<crate::managed::ManagedStore>) {
+        let _ = self.managed.set(store);
+    }
+
+    fn managed_present(&self) -> bool {
+        self.managed.get().is_some_and(|m| m.has_unrevoked_keys())
+    }
+
+    fn managed_active(&self, token: &str) -> bool {
+        self.managed.get().is_some_and(|m| m.is_active_secret(token))
+    }
+
+    /// Whether `token` is a currently valid inference (gateway) key, static
+    /// or managed — independent of dev mode. The management endpoint uses
+    /// this to refuse ordinary app keys.
+    pub fn is_inference_key(&self, token: &str) -> bool {
+        let token = token.trim();
+        !token.is_empty()
+            && ((self.keys.read().unwrap().iter().any(|k| k == token) && !self.expired(token))
+                || self.managed_active(token))
+    }
+
+    /// Static keys (from `STOKE_API_KEYS`) for redacted listings.
+    pub fn static_keys(&self) -> Vec<String> {
+        self.keys.read().unwrap().clone()
     }
 
     /// Reject `key` from `epoch_secs` on (applied at startup from `[[keys]]`).
@@ -795,7 +827,7 @@ impl Auth {
         let keys = self.keys.read().unwrap();
         let dev_mode = std::env::var("STOKE_DEV").unwrap_or_default() == "1";
 
-        if keys.is_empty() {
+        if keys.is_empty() && !self.managed_present() {
             if dev_mode {
                 return Some("anonymous".to_string());
             }
@@ -812,6 +844,7 @@ impl Auth {
 
         match token {
             Some(t) if !t.is_empty() && keys.contains(&t) && !self.expired(&t) => Some(t),
+            Some(t) if !t.is_empty() && self.managed_active(&t) => Some(t),
             _ => None,
         }
     }
@@ -847,6 +880,7 @@ impl Auth {
 
     pub fn is_auth_enabled(&self) -> bool {
         !self.keys.read().unwrap().is_empty()
+            || self.managed_present()
             || std::env::var("STOKE_DEV").unwrap_or_default() != "1"
     }
 
@@ -862,6 +896,7 @@ impl Auth {
         Self {
             keys: RwLock::new(keys.iter().map(|s| s.to_string()).collect()),
             expiries: RwLock::new(HashMap::new()),
+            managed: std::sync::OnceLock::new(),
         }
     }
 }

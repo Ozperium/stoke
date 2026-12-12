@@ -2,10 +2,9 @@
 use serde_json::Value;
 
 pub fn capped(config: &crate::Config, key: &str) -> bool {
-    config
-        .keys
-        .iter()
-        .any(|p| p.key == key && p.budget_usd > 0.0)
+    // Runtime-managed keys count too: a capped managed key must get the same
+    // single-routing and enforced-output treatment as a capped [[keys]] entry.
+    config.key_policy(key).is_some_and(|p| p.budget_usd > 0.0)
 }
 
 pub fn native_policy(config: &crate::Config) -> Result<(), String> {

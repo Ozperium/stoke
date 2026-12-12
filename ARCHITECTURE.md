@@ -61,7 +61,13 @@ The rules (`Auth` in `src/budget.rs`):
 - `STOKE_DEV=1` with no keys: requests run as the `anonymous` identity (local dev only).
 
 The validated bearer key is the identity that budgets, rate limits, and loop detection
-attach to.
+attach to. Runtime-managed keys (created over `/mcp`, stored digest-only in
+`stoke.managed.json`) are checked after the static list and take effect, or stop working,
+on the next request.
+
+`POST /mcp` is the exception to this flow: it never accepts inference keys (`403`) or dev
+mode, only an admin credential (`STOKE_ADMIN_KEY`, `STOKE_ADMIN_READ_KEY` or `[admin] keys`
+digests). See [Management (MCP)](#management-mcp).
 
 ### 2. Budget, rate limit, and loop checks — before any provider call
 
@@ -363,6 +369,23 @@ Ollama bound to `127.0.0.1`. Stoke is the only network-facing door, and it requi
   exactly that cycle and proves inventory import, cross-gateway routing, the hop guard,
   and cycle safety end to end.
 
+## Management (MCP)
+
+`src/mcp.rs` serves `POST /mcp` on the gateway listener (loopback binds only, unless
+`[mcp] allow_non_loopback`). One handler serves both protocol eras: a request whose
+`_meta` names `io.modelcontextprotocol/protocolVersion` is handled statelessly as
+2026-07-28 (headers `MCP-Protocol-Version`, `Mcp-Method`, `Mcp-Name` must mirror the body;
+`server/discover`; `resultType` on results); `initialize` selects the 2025-era shape, with no
+session ids. `stoke-cli mcp` is a stdio transport that forwards each line to `/mcp`, so
+there is a single implementation.
+
+Mutations go through `ManagedStore` (`src/managed.rs`): copy, change, validate, write a temp
+file (`0600`), fsync, rename, then publish in memory under a write mutex. `Config` holds the
+store and merges it in `key_policy`, `app` and `key_allows_scope`; `Auth` consults it in
+`validate`; `security::capped` sees managed caps. A managed key's budget and rate limit are
+applied to `BudgetGuard` on first use after start (only its digest is persisted). The
+ledger is read (spend, holds, audio rows) but never written by management calls.
+
 ## Module map
 
 | File | What it is |
@@ -382,7 +405,9 @@ Ollama bound to `127.0.0.1`. Stoke is the only network-facing door, and it requi
 | `src/builtins.rs` | In-process plugins — prompt harness, PII redaction, code formatter, audit logger — plus the `RouteProfile` type |
 | `src/plugins.rs` | HTTP webhook plugin hooks (`pre_request`, `prompt_filter`, `post_response`) with SSRF protection on webhook URLs |
 | `src/js_plugins.rs` | JS/TS plugin runtime on `deno_core` (V8 on a dedicated thread); compile-time feature `js-plugins`, not built by default |
-| `src/cli.rs` | The `stoke-cli` binary: config generation and inspection helpers |
+| `src/mcp.rs` | `/mcp`: dual-era MCP server (2026-07-28 stateless + 2025-era `initialize`), admin auth, tool schemas and the nine management tools |
+| `src/managed.rs` | Runtime-managed keys and app overrides: digest-only state file, atomic writes, merged over `[[keys]]`/`[apps]`, audit log |
+| `src/cli.rs` | The `stoke-cli` binary: config generation and inspection helpers, and `stoke-cli mcp` (stdio → `/mcp` bridge) |
 | `src/lib.rs` | Library re-exports for integration tests |
 
 ## Configuration
@@ -625,6 +650,7 @@ output responses; protected streaming is refused. Route built-ins remain scoped 
 route.
 
 All `/ui` routes/assets/SSE require `STOKE_ADMIN_KEY` (or explicit unauthenticated local
-dev mode), distinct from inference authentication. Demo calls require a separate
+dev mode), distinct from inference authentication. `/mcp` requires an admin credential
+even in dev mode (`[mcp]`, `[admin]`; see `docs/mcp.md`). Demo calls require a separate
 `x-stoke-key` and never reuse the operator password. Tenant budget API rows are
 caller-scoped and global aggregate receipts are withheld.

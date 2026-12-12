@@ -43,7 +43,75 @@ pub struct Config {
     /// Native OpenAI audio routes (`/v1/audio/transcriptions`, `/v1/audio/speech`).
     #[serde(default)]
     pub audio: AudioConfig,
+    /// `[mcp]`: the management endpoint (`/mcp`) and its state file.
+    #[serde(default)]
+    pub mcp: McpConfig,
+    /// `[admin]`: management credentials (digests only) beyond `STOKE_ADMIN_KEY`.
+    #[serde(default)]
+    pub admin: AdminConfig,
+    /// Runtime-managed keys and app model lists, merged over this file's
+    /// `[[keys]]` and `[apps]` (see `managed.rs`). Never read from TOML.
+    #[serde(skip)]
+    pub managed: std::sync::Arc<crate::managed::ManagedStore>,
+    /// The file this config was loaded from, when loaded from disk.
+    #[serde(skip)]
+    pub source_path: Option<PathBuf>,
 }
+
+/// `[mcp]`: the Model Context Protocol management endpoint.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpConfig {
+    /// Serve `/mcp` (default true). It always requires an admin credential.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Serve `/mcp` when `[server] host` is not a loopback address. Off by
+    /// default: management stays on the local machine unless you opt in.
+    #[serde(default)]
+    pub allow_non_loopback: bool,
+    /// Managed state file. Relative paths resolve against the config file's
+    /// directory. Default: `stoke.managed.json` next to `stoke.toml`.
+    /// `STOKE_MANAGED_PATH` overrides it.
+    #[serde(default)]
+    pub state_path: Option<String>,
+}
+
+impl Default for McpConfig {
+    fn default() -> Self {
+        Self { enabled: true, allow_non_loopback: false, state_path: None }
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// `[admin]`: additional management credentials, stored as SHA-256 digests.
+/// `STOKE_ADMIN_KEY` (read + write) and `STOKE_ADMIN_READ_KEY` (read only)
+/// need no entry here.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct AdminConfig {
+    #[serde(default)]
+    pub keys: Vec<AdminKeyConfig>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AdminKeyConfig {
+    /// Label used in the audit log.
+    pub name: String,
+    /// Lowercase hex SHA-256 of the admin secret (`printf %s "$KEY" | shasum -a 256`).
+    pub sha256: String,
+    /// `read` (status, listings, budget, usage) and/or `write` (key and app
+    /// changes). Default: both.
+    #[serde(default = "default_admin_scopes")]
+    pub scopes: Vec<String>,
+}
+
+fn default_admin_scopes() -> Vec<String> {
+    vec![ADMIN_SCOPE_READ.to_string(), ADMIN_SCOPE_WRITE.to_string()]
+}
+
+pub const ADMIN_SCOPE_READ: &str = "read";
+pub const ADMIN_SCOPE_WRITE: &str = "write";
 
 /// Endpoint scopes a `[[keys]]` entry may grant. Without `scopes`, a key may
 /// use every endpoint its models support (text always; audio when its app
@@ -475,9 +543,58 @@ pub struct KeyPolicy {
 }
 
 impl Config {
-    /// The `[[keys]]` policy for a validated gateway key, if any.
-    pub fn key_policy(&self, key: &str) -> Option<&KeyPolicy> {
-        self.keys.iter().find(|p| p.key == key)
+    /// The policy for a validated gateway key: its `[[keys]]` entry, or the
+    /// equivalent policy of an active runtime-managed key.
+    pub fn key_policy(&self, key: &str) -> Option<KeyPolicy> {
+        self.keys
+            .iter()
+            .find(|p| p.key == key)
+            .cloned()
+            .or_else(|| self.managed.policy_for_secret(key))
+    }
+
+    /// `[apps.<name>]` with any runtime override applied; managed-only apps
+    /// start from an empty app.
+    pub fn app(&self, name: &str) -> Option<AppConfig> {
+        let base = self.apps.get(name).cloned();
+        match (base, self.managed.app_override(name)) {
+            (Some(mut app), Some(ov)) => {
+                ov.apply(&mut app);
+                Some(app)
+            }
+            (Some(app), None) => Some(app),
+            (None, Some(ov)) => {
+                let mut app = AppConfig::default();
+                ov.apply(&mut app);
+                Some(app)
+            }
+            (None, None) => None,
+        }
+    }
+
+    /// Every app name, TOML-defined or managed, sorted.
+    pub fn app_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = self.apps.keys().cloned().collect();
+        names.extend(self.managed.snapshot().apps.into_keys());
+        names.sort();
+        names.dedup();
+        names
+    }
+
+    /// Where runtime-managed state lives: `STOKE_MANAGED_PATH`, else
+    /// `[mcp] state_path` (relative to the config file), else
+    /// `stoke.managed.json` next to the config file.
+    pub fn managed_state_path(&self) -> Option<PathBuf> {
+        if let Some(p) = env::var_os("STOKE_MANAGED_PATH").filter(|p| !p.is_empty()) {
+            return Some(PathBuf::from(p));
+        }
+        let dir = self.source_path.as_ref().and_then(|p| p.parent()).map(PathBuf::from);
+        match (&self.mcp.state_path, dir) {
+            (Some(p), _) if PathBuf::from(p).is_absolute() => Some(PathBuf::from(p)),
+            (Some(p), Some(dir)) => Some(dir.join(p)),
+            (None, Some(dir)) => Some(dir.join("stoke.managed.json")),
+            (_, None) => None,
+        }
     }
 
     /// Whether a validated gateway key may use `scope`.
@@ -494,7 +611,7 @@ impl Config {
         if let Some(scopes) = &policy.scopes {
             return scopes.iter().any(|s| s == scope);
         }
-        let app = policy.app.as_deref().and_then(|name| self.apps.get(name));
+        let app = policy.app.as_deref().and_then(|name| self.app(name));
         match scope {
             SCOPE_TEXT => true,
             SCOPE_AUDIO_TRANSCRIBE => app.is_some_and(|a| !a.transcriptions.is_empty()),
@@ -566,8 +683,9 @@ impl Config {
         let path = Self::find_config_path()?;
         let content = std::fs::read_to_string(&path)
             .map_err(|e| format!("Failed to read {}: {}", path.display(), e))?;
-        let config: Config = toml::from_str(&content)
+        let mut config: Config = toml::from_str(&content)
             .map_err(|e| format!("Failed to parse {}: {}", path.display(), e))?;
+        config.source_path = Some(std::fs::canonicalize(&path).unwrap_or(path.clone()));
 
         // Warn about plaintext API keys in config
         for p in &config.providers {
@@ -610,6 +728,7 @@ impl Config {
             if !key.budget_usd.is_finite() || key.budget_usd < 0.0 { return Err("[[keys]] budget_usd must be finite and nonnegative".into()); }
         }
         self.validate_audio()?;
+        self.validate_admin()?;
         for route in &self.routes {
             if route.budget_usd != 0.0 || route.rate_limit != 0 {
                 return Err(format!("route '{}' budget_usd/rate_limit are unsupported; migrate enforcement to [[keys]] budget_usd and rate_limit_rpm", route.name));
@@ -852,6 +971,23 @@ impl Config {
             }
             if price.fields().iter().all(Option::is_none) {
                 return Err(format!("[pricing.audio.\"{model}\"] declares no price"));
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_admin(&self) -> Result<(), String> {
+        for key in &self.admin.keys {
+            if key.sha256.len() != 64 || !key.sha256.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+                return Err(format!("[admin] key '{}': sha256 must be 64 lowercase hex characters", key.name));
+            }
+            if key.scopes.is_empty() {
+                return Err(format!("[admin] key '{}': scopes must not be empty", key.name));
+            }
+            for scope in &key.scopes {
+                if scope != ADMIN_SCOPE_READ && scope != ADMIN_SCOPE_WRITE {
+                    return Err(format!("[admin] key '{}': unknown scope '{scope}'; use read or write", key.name));
+                }
             }
         }
         Ok(())

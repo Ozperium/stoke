@@ -395,7 +395,7 @@ impl Ctx {
             .state
             .config
             .key_policy(key)
-            .and_then(|p| p.app.clone());
+            .and_then(|p| p.app);
         self.api_key = Some(key.to_string());
     }
 
@@ -790,9 +790,9 @@ fn resolve<'a>(
 ) -> Resolution<'a> {
     let app = config
         .key_policy(api_key)
-        .and_then(|p| p.app.as_deref())
-        .and_then(|name| config.apps.get(name));
-    let model = match app {
+        .and_then(|p| p.app)
+        .and_then(|name| config.app(&name));
+    let model = match &app {
         Some(app) => {
             let (aliases, allowed) = match route {
                 Route::Transcriptions => (&app.transcription_aliases, &app.transcriptions),
@@ -1056,7 +1056,9 @@ struct Admitted {
 async fn admit(ctx: &Ctx, api_key: &str) -> Result<Admitted, Response> {
     let state = &ctx.state;
     let policy = state.config.key_policy(api_key);
-    let app = ctx.app.as_deref().and_then(|name| state.config.apps.get(name).map(|a| (name, a)));
+    let policy = policy.as_ref();
+    let app_config = ctx.app.as_deref().and_then(|name| state.config.app(name).map(|a| (name, a)));
+    let app = app_config.as_ref().map(|(name, a)| (*name, a));
 
     let mut limits = vec![(format!("key:{}", ctx.key_id), policy.map_or(0, |p| p.max_concurrent))];
     if let Some((name, app)) = app {

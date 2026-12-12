@@ -703,6 +703,10 @@ mod tests {
             subscription_fallback: Default::default(),
             apps: Default::default(),
             audio: Default::default(),
+            mcp: Default::default(),
+            admin: Default::default(),
+            managed: Default::default(),
+            source_path: None,
         };
         NodeRegistry::from_config(&config)
     }
