@@ -164,6 +164,13 @@ tier = "local"
 # input_per_1m = 3.00
 # output_per_1m = 15.00
 #
+# Capped native Responses size an encrypted reasoning replay from the
+# reasoning tokens billed when the item passed through Stoke, else from the
+# provider's free input-token count. Only when both are unavailable does Stoke
+# reserve the full context configured here; without it such a replay is refused.
+# [pricing.responses_replay_context_tokens]
+# "<the model id you send>" = 1000000
+
 # Serve unpriced models anyway, accepting that budget_usd cannot see them:
 # [pricing]
 # unpriced = "free"
@@ -189,6 +196,50 @@ tier = "local"
 # key = "agent-key"           # must also appear in STOKE_API_KEYS
 # budget_usd = 20.0           # hard cap; 429 once cumulative spend reaches it
 # rate_limit_rpm = 60         # sliding 60s window
+
+# Optional key fields (all default off; see docs/audio.md):
+# app = "zoe"                 # bind to [apps.zoe] allowlists/aliases/limits
+# scopes = ["audio.transcribe"]  # optional restriction to exactly these endpoints.
+#                             # Omitted: text endpoints, plus each audio endpoint
+#                             # the key's app lists models for (one key, model
+#                             # picked by the request's `model`). No app and no
+#                             # scopes = text endpoints only, as before.
+# expires_at = "2027-01-15T00:00:00Z"  # rotation: rejected (401) from then on, no restart
+# max_concurrent = 2          # audio requests in flight for this key
+# audio_seconds_per_day = 3600
+
+# ─── Native audio (/v1/audio/transcriptions, /v1/audio/speech) ───
+# Audio is held in memory only, never logged/cached/hashed; hooks never run.
+# [apps.zoe]
+# transcriptions = ["<stt-model-id>", "<local-whisper-id>"]  # allowlist
+# speech = ["<tts-model-id>"]
+# rate_limit_rpm = 60
+# max_concurrent = 4
+# audio_seconds_per_day = 7200
+# [apps.zoe.transcription_aliases]
+# "zoe-stt" = "<stt-model-id>"   # switch models here without redeploying the client
+# [apps.zoe.speech_aliases]
+# "zoe-tts" = "<tts-model-id>"
+#
+# [audio.transcriptions]
+# max_upload_bytes = 25000000    # whole multipart body; 413 before any provider call
+# timeout_secs = 120             # total upstream timeout
+# allowed_tiers = []             # e.g. ["local"] to keep audio on owned hardware
+# audit_log = false              # metadata-only JSONL to [builtins.audit_log] path
+# max_audio_seconds = 1500       # budget-hold sizing
+# assumed_bytes_per_second = 2000
+# [audio.speech]
+# max_body_bytes = 8192
+# max_input_chars = 4096
+# first_byte_timeout_secs = 60
+#
+# [pricing.audio."<stt-model-id>"]
+# audio_input_per_1m = 6.0       # USD per 1M audio input tokens
+# input_per_1m = 2.5             # text input tokens
+# output_per_1m = 10.0           # transcript (or speech audio) output tokens
+# per_minute = 0.006             # when the provider reports only a duration
+# [pricing.audio."<tts-model-id>"]
+# per_1m_chars = 15.0            # when speech returns no usage
 
 # RouteProfile budget_usd/rate_limit are unsupported and must remain zero.
 # Migrate route spend/rate enforcement to [[keys]] above; allowed_tiers remains supported.

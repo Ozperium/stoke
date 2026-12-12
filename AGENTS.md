@@ -11,6 +11,7 @@ cargo test                  # unit + integration tests, all must pass
 ./scripts/smoke.sh          # end-to-end: discovery, placement, streaming, failover — no Ollama needed
 ./scripts/smoke_federation.sh   # two gateways, hop guard, cycle safety
 ./scripts/smoke_responses.sh    # native Responses JSON/SSE passthrough
+./scripts/smoke_audio.sh        # native audio transcription/speech, privacy, ledger rows
 ./scripts/smoke_client_run.sh   # Claude Code/Codex launcher contract
 ```
 
@@ -24,6 +25,7 @@ CI (`.github/workflows/ci.yml`) runs the test suite and all five smoke harnesses
 - `src/auto_route.rs` — the auto-routing scorer.
 - `src/messages.rs` — the Anthropic `/v1/messages` endpoint.
 - `src/responses.rs` — the OpenAI `/v1/responses` endpoint.
+- `src/audio.rs` — the OpenAI `/v1/audio/transcriptions` and `/v1/audio/speech` endpoints (see `docs/audio.md`).
 - `src/client_run.rs` — `stoke run claude|codex` child-process launchers.
 - `src/config.rs`, `src/cache.rs`, `src/failover.rs`, `src/router.rs`, `src/cli.rs`.
 - `scripts/` — smoke harnesses and a mock Ollama.

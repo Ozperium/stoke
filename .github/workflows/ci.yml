@@ -94,6 +94,9 @@ jobs:
       - name: Smoke — OpenAI Responses passthrough
         run: ./scripts/smoke_responses.sh
 
+      - name: Smoke — native audio (transcriptions, speech, privacy, ledger)
+        run: ./scripts/smoke_audio.sh
+
       - name: Smoke — Claude Code and Codex launchers
         run: ./scripts/smoke_client_run.sh
 

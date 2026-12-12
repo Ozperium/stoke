@@ -514,6 +514,23 @@ impl Builtins {
             .join("\n")
     }
 
+    /// Append a caller-built metadata-only entry to the audit log, ignoring
+    /// `log_body`. Used by the audio routes, which never log content.
+    pub fn audit_metadata(&self, entry: &Value) {
+        let Some(path) = &self.audit_path else { return };
+        use std::io::Write;
+        let mut options = std::fs::OpenOptions::new();
+        options.create(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        if let Ok(mut file) = options.open(path) {
+            let _ = writeln!(file, "{}", entry);
+        }
+    }
+
     fn audit_log(
         &self,
         model: &str,

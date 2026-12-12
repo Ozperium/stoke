@@ -234,6 +234,11 @@ impl BudgetGuard {
         self.ledger = Some(ledger);
     }
 
+    /// The attached durable ledger, if any (request-row metering).
+    pub fn ledger(&self) -> Option<&Arc<crate::ledger::Ledger>> {
+        self.ledger.as_ref()
+    }
+
     /// Only a validated ledger can supply a durable identity.
     pub fn durable_key_id_for(&self, key: &str) -> Option<String> {
         self.ledger.as_ref().map(|ledger| ledger.key_id(key))
@@ -746,6 +751,10 @@ struct ReceiptTotals {
 pub struct Auth {
     /// Valid API keys. Empty = no auth required.
     keys: RwLock<Vec<String>>,
+    /// Key -> Unix second after which it is rejected (`[[keys]] expires_at`).
+    /// Checked on every request, so a rotated key stops working at its expiry
+    /// without a restart. Keys without an entry never expire.
+    expiries: RwLock<HashMap<String, i64>>,
 }
 
 impl Auth {
@@ -759,7 +768,24 @@ impl Auth {
             .collect();
         Self {
             keys: RwLock::new(keys),
+            expiries: RwLock::new(HashMap::new()),
         }
+    }
+
+    /// Reject `key` from `epoch_secs` on (applied at startup from `[[keys]]`).
+    pub fn set_expiry(&self, key: &str, epoch_secs: i64) {
+        self.expiries
+            .write()
+            .unwrap()
+            .insert(key.to_string(), epoch_secs);
+    }
+
+    fn expired(&self, key: &str) -> bool {
+        self.expiries
+            .read()
+            .unwrap()
+            .get(key)
+            .is_some_and(|until| chrono::Utc::now().timestamp() >= *until)
     }
 
     /// Validate an API key from the Authorization header.
@@ -785,7 +811,7 @@ impl Auth {
             .map(|s| s.trim().to_string());
 
         match token {
-            Some(t) if !t.is_empty() && keys.contains(&t) => Some(t),
+            Some(t) if !t.is_empty() && keys.contains(&t) && !self.expired(&t) => Some(t),
             _ => None,
         }
     }
@@ -835,6 +861,7 @@ impl Auth {
     pub(crate) fn with_keys(keys: &[&str]) -> Self {
         Self {
             keys: RwLock::new(keys.iter().map(|s| s.to_string()).collect()),
+            expiries: RwLock::new(HashMap::new()),
         }
     }
 }
@@ -999,6 +1026,25 @@ mod tests {
             auth.is_auth_enabled(),
             "keys are present even though the process env has none"
         );
+    }
+
+    #[test]
+    fn expired_keys_are_rejected_at_request_time_on_every_auth_path() {
+        let auth = Auth::with_keys(&["old-key", "new-key"]);
+        let now = chrono::Utc::now().timestamp();
+        auth.set_expiry("old-key", now + 3600);
+        auth.set_expiry("new-key", now + 7200);
+        // Overlap: both keys valid before the old key's expiry.
+        assert_eq!(auth.validate(Some("Bearer old-key")).as_deref(), Some("old-key"));
+        assert_eq!(auth.validate(Some("Bearer new-key")).as_deref(), Some("new-key"));
+        // Expiry passes (no restart): the old key is refused everywhere.
+        auth.set_expiry("old-key", now - 1);
+        assert_eq!(auth.validate(Some("Bearer old-key")), None);
+        assert_eq!(auth.validate_gateway(Some("old-key"), None), None);
+        let mut headers = HeaderMap::new();
+        headers.insert("x-api-key", "old-key".parse().unwrap());
+        assert_eq!(auth.validate_gateway_headers(&headers), None);
+        assert_eq!(auth.validate(Some("Bearer new-key")).as_deref(), Some("new-key"));
     }
 
     #[test]

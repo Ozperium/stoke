@@ -701,6 +701,8 @@ mod tests {
             pricing: Default::default(),
             limits: Default::default(),
             subscription_fallback: Default::default(),
+            apps: Default::default(),
+            audio: Default::default(),
         };
         NodeRegistry::from_config(&config)
     }

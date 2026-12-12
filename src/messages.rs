@@ -1982,6 +1982,7 @@ mod tests {
             dashboard: Arc::new(crate::dashboard::Dashboard::new(8)),
             demo_gate: Arc::default(),
             subscription_token_resolver: default_subscription_token_resolver(),
+            audio: Arc::new(crate::audio::AudioState::default()),
             #[cfg(feature = "js-plugins")]
             js_plugins: Arc::new(crate::js_plugins::JsPlugins::load(&[]).unwrap()),
         }

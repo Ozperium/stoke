@@ -373,6 +373,7 @@ Ollama bound to `127.0.0.1`. Stoke is the only network-facing door, and it requi
 | `src/nodes.rs` | Node registry: poll loop, warm/cold/unknown ranking with explain strings, RAII in-flight guards, federation polling and aggregation (incl. `models_meta`: context windows, tool capability, measured TTFT/tokens-per-sec), lazy `/api/show` metadata fetch, `record_stream_stats` EWMAs, `/v1/nodes` snapshot |
 | `src/failover.rs` | Connect-phase streaming failover across ranked candidates; hands the in-flight guard to the stream so load stays counted for the stream's lifetime; `stream_hedged` races two zero-marginal nodes (hop headers on both attempts) |
 | `src/router.rs` | Provider passthrough (`call_provider` / `call_provider_hop` with the hop header), the shared pooled HTTP client, and experimental multi-model request strategies |
+| `src/audio.rs` | Native `/v1/audio/transcriptions` and `/v1/audio/speech`: in-memory multipart parsing and byte-for-byte forwarding, app allowlists/aliases, scopes, concurrency/app-rate/daily-seconds limits, audio pricing and budget holds, SSE usage tap, and per-request `audio_requests` ledger rows |
 | `src/cache.rs` | Response cache: exact hash layer always on for deterministic requests, semantic embedding layer opt-in, TTL eviction |
 | `src/cost.rs` | Operator-configured per-1M-token prices, the fail-closed dispatch gate, and per-request `CostBreakdown` (the `stoke_cost` field) |
 | `src/ttft.rs` | Time-to-first-token tracking scaffolding — not yet fed by the request path; live per-node latency EWMA is on `/v1/nodes` instead |
@@ -486,6 +487,8 @@ Environment variables (server):
 | `POST /v1/chat/completions` | required | OpenAI-compatible chat, SSE streaming, `tool_calls` passthrough |
 | `POST /v1/messages` | required | Anthropic Messages native passthrough, plus explicitly selected local Chat/Codex bridge aliases; native provider/translation feature limits apply |
 | `POST /v1/responses` | required | Native OpenAI Responses JSON/SSE passthrough; metered usage is charged from `response.completed`; subscription traffic is not dollar-metered |
+| `POST /v1/audio/transcriptions` | required + `audio.transcribe` (implicit for app keys whose app lists a transcription model) | Native OpenAI transcription: multipart forwarded byte-for-byte, provider body/SSE returned unchanged; see [Native audio endpoints](#native-audio-endpoints) |
+| `POST /v1/audio/speech` | required + `audio.speech` (implicit for app keys whose app lists a speech model) | Native OpenAI speech: provider audio streamed with its `Content-Type` |
 | `POST <route profile paths>` | required | Same handler with the profile's pinned defaults |
 | `GET /ui` | required | Embedded control-room UI; browser Basic Auth uses a Stoke API key as password |
 | `POST /ui/demo` | required | Five-request enforcement demo |
@@ -502,6 +505,51 @@ CLI commands are split by binary: `stoke` serves the gateway and launches `stoke
 claude|codex`; `stoke-cli` provides `setup`, `init`, `serve`, `route`, `bench`, `models`,
 `pricing`, `routes`, `login-claude`, `ledger`, and `version`. `stoke login-claude` is not
 the implemented command; use the binary that owns the command (`stoke-cli login-claude`).
+
+## Native audio endpoints
+
+`src/audio.rs` serves `POST /v1/audio/transcriptions` (multipart) and `POST /v1/audio/speech`
+(JSON). Order of operations, all before any provider traffic:
+
+1. **Auth.** `require_auth` and the handler both validate the key. Audio paths answer in the
+   OpenAI error shape, and a failed auth still writes a ledger row (key id `-`). Expired
+   `[[keys]] expires_at` keys are rejected inside `Auth::validate`. Every endpoint funnels
+   through that check, so a rotated key stops working everywhere at its expiry, with no restart.
+2. **Scope.** `Config::key_allows_scope` is the single decision for every inference path. A key
+   without `scopes` may use every endpoint its models support: text always, plus
+   `audio.transcribe` / `audio.speech` when its `[apps.<app>]` lists models for that endpoint,
+   so one app key serves chat, messages, responses and audio, selected by `model`. Keys with
+   neither `app` nor `scopes` keep the legacy contract (text only). Explicit `scopes` are an
+   exact restriction, and `require_auth` enforces `text` on the other inference paths.
+   `realtime` is never implicit.
+3. **Size.** `Content-Length` is checked against `max_upload_bytes`. The body is then read
+   into memory while counting bytes (chunked uploads included), so oversize is `413` with no
+   provider traffic. Nothing is spilled to disk. The handler reads the raw body stream, so
+   axum's default body limit does not apply.
+4. **Parse and resolve.** Stoke parses the multipart in memory, resolves the app alias,
+   checks the app allowlist (`403 model_not_allowed`), and selects providers of type
+   `openai`/`openai_compatible`/`stoke` whose `models` list the resolved model. The route's
+   `allowed_tiers` and the hop guard apply. Unknown models are `400` and are never sent to a
+   fallback provider. Media type is judged by extension/MIME (`415`).
+5. **Limits and money.** Checked in this order: per-key/app concurrency, app requests per
+   minute, the key's durable budget and RPM (`BudgetGuard::check` with no prompt hash, since
+   audio is never hashed), and audio seconds per UTC day (summed from ledger rows). Then
+   `unpriced = "refuse"` pricing admission and a budget hold sized from file size or input
+   length.
+6. **Dispatch.** Stoke forwards the original bytes, or replaces only the `model` part for an
+   alias. Failover to the next provider for the same model happens only on connect failure,
+   before any byte was sent. Transcription has a total timeout; speech has a first-byte timeout.
+7. **Respond and settle.** The provider body and `Content-Type` are returned unchanged, plus
+   `x-request-id` and `x-stoke-route`. SSE/speech streams pass through chunk by chunk, and a
+   tap keeps only the last `usage` object. On completion (stream end or client disconnect),
+   Stoke settles the hold from usage (tokens, else duration × `per_minute`, else characters ×
+   `per_1m_chars`, else the conservative hold) and writes one `audio_requests` row:
+   metadata only, never content. Provider 4xx keeps its status and `type`/`code` with a
+   generic message, 5xx becomes `502`, a timeout becomes `504`.
+
+Audio routes never run webhook/JS hooks, the response cache, coalescing or loop detection.
+`[audio.<route>] audit_log = true` writes metadata-only JSONL lines. Configuration
+reference: [docs/audio.md](docs/audio.md).
 
 ## Failure semantics
 
