@@ -1,5 +1,6 @@
 mod anthropic_oauth;
 mod anthropic_translate;
+mod audio;
 mod auto_route;
 mod budget;
 mod builtins;
@@ -134,6 +135,8 @@ pub struct AppState {
     /// production default reads `~/.stoke/anthropic_oauth.json`; tests swap in
     /// a canned resolver so no token material is ever needed on disk.
     subscription_token_resolver: crate::messages::SubscriptionTokenResolver,
+    /// Per-process concurrency and app-rate state for the audio routes.
+    audio: Arc<audio::AudioState>,
     #[cfg(feature = "js-plugins")]
     js_plugins: Arc<js_plugins::JsPlugins>,
 }
@@ -291,6 +294,20 @@ async fn main() {
     let node_registry = Arc::new(nodes::NodeRegistry::from_config(&config));
     nodes::spawn_poller(node_registry.clone());
 
+    // Key rotation: an `expires_at` key is rejected from that instant on, at
+    // request time, so the old key stops working without a restart.
+    let auth = Auth::new();
+    for policy in &config.keys {
+        if let Some(expiry) = policy.expires_at.as_ref().and_then(|e| e.epoch_secs().ok()) {
+            auth.set_expiry(&policy.key, expiry);
+            tracing::info!(
+                "policy: key {}… expires at {}",
+                &policy.key[..8.min(policy.key.len())],
+                expiry
+            );
+        }
+    }
+
     let state = AppState {
         config: Arc::new(config),
         cache: Arc::new(ResponseCache::new(
@@ -300,7 +317,7 @@ async fn main() {
         )),
         coalescer: Arc::new(Coalescer::default()),
         ttft: Arc::new(TtftTracker::new()),
-        auth: Arc::new(Auth::new()),
+        auth: Arc::new(auth),
         budget: Arc::new(budget),
         dashboard: Arc::new(dashboard::Dashboard::new(100)),
         demo_gate: Arc::new(tokio::sync::Mutex::new(())),
@@ -308,6 +325,7 @@ async fn main() {
         plugins: Arc::new(plugins::Plugins::new(plugins_config)),
         builtins: Arc::new(builtins::Builtins::new(builtins_config)),
         subscription_token_resolver: crate::messages::default_subscription_token_resolver(),
+        audio: Arc::new(audio::AudioState::default()),
         #[cfg(feature = "js-plugins")]
         js_plugins,
     };
@@ -334,6 +352,8 @@ async fn main() {
             .route("/v1/chat/completions", post(chat_completions))
             .route("/v1/messages", post(messages::messages))
             .route("/v1/responses", post(responses::responses))
+            .route(audio::TRANSCRIPTIONS_PATH, post(audio::transcriptions))
+            .route(audio::SPEECH_PATH, post(audio::speech))
             .route("/v1/routes", get(list_routes));
 
         // Register dynamic route profiles
@@ -599,11 +619,35 @@ async fn require_auth(State(state): State<AppState>, req: Request, next: Next) -
     // gateway key can never leak as a provider credential.
     match state.auth.validate_gateway_headers(req.headers()) {
         Some(key) => {
+            // Endpoint scopes. Keys without `scopes` keep the legacy contract
+            // (every text endpoint); audio routes check their own scope and
+            // answer in the OpenAI error shape.
+            if let Some(scope) = required_scope(req.method(), &path) {
+                if !state.config.key_allows_scope(&key, scope) {
+                    return (StatusCode::FORBIDDEN, "This key is not allowed to use this endpoint")
+                        .into_response();
+                }
+            }
             let mut req = req;
             req.extensions_mut().insert(key);
             next.run(req).await
         }
+        None if audio::Route::from_path(&path).is_some() => audio::unauthorized(&state, &path),
         None => (StatusCode::UNAUTHORIZED, "Invalid or missing API key").into_response(),
+    }
+}
+
+/// The scope an inference request needs. Read-only status endpoints need
+/// none beyond a valid key; audio routes enforce their scope in the handler.
+fn required_scope(method: &axum::http::Method, path: &str) -> Option<&'static str> {
+    if audio::is_audio_path(path) {
+        None
+    } else if path == "/v1/realtime" || path.starts_with("/v1/realtime/") {
+        Some(config::SCOPE_REALTIME)
+    } else if method == axum::http::Method::GET || method == axum::http::Method::HEAD {
+        None
+    } else {
+        Some(config::SCOPE_TEXT)
     }
 }
 
