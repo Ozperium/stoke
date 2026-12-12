@@ -20,6 +20,7 @@ fn main() -> ExitCode {
         "ledger" => stoke::ledger::cli_main(&args[2..]),
         "pricing" => cli_pricing(&args[2..]),
         "routes" => cli_routes(&args[2..]),
+        "mcp" => cli_mcp(&args[2..]),
         "version" | "--version" | "-V" => {
             println!("stoke {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
@@ -51,6 +52,7 @@ fn print_usage() {
           login-claude  Sign in with your Claude subscription (or --status)\n  \
           ledger    Durable ledger: status, reconcile (crash recovery)\n  \
            pricing  Show model pricing\n  \
+           mcp      MCP stdio server for agents (bridges to the gateway's /mcp)\n  \
            version  Show version\n\n\
          Quick start:\n  \
            stoke init          # generate config\n  \
@@ -63,6 +65,146 @@ fn print_usage() {
            STOKE_SEMANTIC_CACHE  Set to enable semantic cache\n\n\
          Full docs: https://github.com/Ozperium/stoke"
     );
+}
+
+/// `stoke-cli mcp`: an MCP stdio transport for the gateway's management
+/// endpoint. Each newline-delimited JSON-RPC message from stdin is POSTed to
+/// `/mcp` with the transport headers derived from the message itself, and the
+/// reply is written to stdout. Both protocol eras pass through unchanged: the
+/// gateway is the single implementation, so stdio and HTTP clients see the
+/// same tools, auth and audit log. The admin key comes from STOKE_ADMIN_KEY
+/// and is never written to stdout.
+fn cli_mcp(args: &[String]) -> ExitCode {
+    use std::io::{BufRead, Write};
+
+    let mut url = std::env::var("STOKE_MCP_URL").unwrap_or_else(|_| format!("{}/mcp", proxy_url().trim_end_matches('/')));
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--url" if i + 1 < args.len() => {
+                url = args[i + 1].clone();
+                i += 2;
+            }
+            "--help" | "-h" => {
+                eprintln!(
+                    "Usage: stoke-cli mcp [--url URL]\n\n\
+                     MCP stdio server (protocol 2026-07-28 and 2025-era initialize clients).\n\
+                     Forwards to the running gateway's /mcp endpoint.\n\n\
+                     Environment:\n  \
+                       STOKE_ADMIN_KEY  admin credential (required; not an app key)\n  \
+                       STOKE_MCP_URL    endpoint (default: $STOKE_URL/mcp or http://127.0.0.1:8787/mcp)"
+                );
+                return ExitCode::SUCCESS;
+            }
+            other => {
+                eprintln!("stoke-cli mcp: unknown option {other}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+    let Some(key) = std::env::var("STOKE_ADMIN_KEY").ok().map(|k| k.trim().to_string()).filter(|k| !k.is_empty()) else {
+        eprintln!("stoke-cli mcp: STOKE_ADMIN_KEY is not set");
+        return ExitCode::FAILURE;
+    };
+    let agent = ureq::AgentBuilder::new()
+        .timeout(std::time::Duration::from_secs(120))
+        .redirects(0)
+        .build();
+    let stdin = std::io::stdin();
+    let mut stdout = std::io::stdout();
+    // Legacy clients negotiate once via initialize; later requests carry no
+    // per-request version, so the bridge mirrors the negotiated one.
+    let mut negotiated: Option<String> = None;
+    for line in stdin.lock().lines() {
+        let Ok(line) = line else { break };
+        if line.trim().is_empty() {
+            continue;
+        }
+        let msg: serde_json::Value = match serde_json::from_str(&line) {
+            Ok(v) => v,
+            Err(_) => {
+                let err = serde_json::json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32700, "message": "Parse error"}});
+                let _ = writeln!(stdout, "{err}");
+                let _ = stdout.flush();
+                continue;
+            }
+        };
+        let id = msg.get("id").cloned();
+        let method = msg.get("method").and_then(|m| m.as_str()).map(str::to_string);
+        let meta_version = msg
+            .pointer("/params/_meta/io.modelcontextprotocol~1protocolVersion")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+        let mut request = agent
+            .post(&url)
+            .set("content-type", "application/json")
+            .set("accept", "application/json, text/event-stream")
+            .set("authorization", &format!("Bearer {key}"));
+        if let Some(version) = meta_version.as_ref().or(negotiated.as_ref()) {
+            if method.as_deref() != Some("initialize") {
+                request = request.set("mcp-protocol-version", version);
+            }
+        }
+        if let Some(m) = &method {
+            request = request.set("mcp-method", m);
+            if matches!(m.as_str(), "tools/call" | "prompts/get" | "resources/read") {
+                let field = if m == "resources/read" { "uri" } else { "name" };
+                if let Some(name) = msg.pointer(&format!("/params/{field}")).and_then(|v| v.as_str()) {
+                    request = request.set("mcp-name", &mcp_header_value(name));
+                }
+            }
+        }
+        let (status, body) = match request.send_string(&line) {
+            Ok(resp) => (resp.status(), resp.into_string().unwrap_or_default()),
+            Err(ureq::Error::Status(code, resp)) => (code, resp.into_string().unwrap_or_default()),
+            Err(e) => {
+                if let Some(id) = id {
+                    let err = serde_json::json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32603,
+                        "message": format!("Stoke gateway unreachable at {url}: {}", e.kind())}});
+                    let _ = writeln!(stdout, "{err}");
+                    let _ = stdout.flush();
+                }
+                continue;
+            }
+        };
+        let Some(id) = id else { continue }; // notification: nothing to relay
+        let parsed: Option<serde_json::Value> = serde_json::from_str(&body).ok();
+        let out = match parsed {
+            Some(v) if v.get("jsonrpc").is_some() => {
+                if method.as_deref() == Some("initialize") {
+                    negotiated = v.pointer("/result/protocolVersion").and_then(|p| p.as_str()).map(str::to_string);
+                }
+                v
+            }
+            other => {
+                let detail = other
+                    .as_ref()
+                    .and_then(|v| v.get("error"))
+                    .and_then(|e| e.as_str())
+                    .unwrap_or("unexpected response")
+                    .to_string();
+                serde_json::json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32603,
+                    "message": format!("Stoke gateway returned HTTP {status}: {detail}")}})
+            }
+        };
+        let _ = writeln!(stdout, "{out}");
+        let _ = stdout.flush();
+    }
+    ExitCode::SUCCESS
+}
+
+/// MCP header value encoding: plain visible ASCII, else `=?base64?…?=`.
+fn mcp_header_value(value: &str) -> String {
+    use base64::Engine;
+    let plain = !value.is_empty()
+        && value.bytes().all(|b| (0x20..=0x7e).contains(&b))
+        && value.trim() == value
+        && !(value.starts_with("=?base64?") && value.ends_with("?="));
+    if plain {
+        value.to_string()
+    } else {
+        format!("=?base64?{}?=", base64::engine::general_purpose::STANDARD.encode(value.as_bytes()))
+    }
 }
 
 fn proxy_url() -> String {

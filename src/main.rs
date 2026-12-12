@@ -12,6 +12,8 @@ mod cost;
 mod dashboard;
 mod failover;
 mod ledger;
+mod managed;
+mod mcp;
 mod messages;
 mod model_alias;
 mod nodes;
@@ -137,6 +139,8 @@ pub struct AppState {
     subscription_token_resolver: crate::messages::SubscriptionTokenResolver,
     /// Per-process concurrency and app-rate state for the audio routes.
     audio: Arc<audio::AudioState>,
+    /// Management endpoint state: admin credential digests and start time.
+    mcp: Arc<mcp::McpState>,
     #[cfg(feature = "js-plugins")]
     js_plugins: Arc<js_plugins::JsPlugins>,
 }
@@ -171,7 +175,8 @@ fn handle_flags() {
                    -h, --help      print this help and exit\n\n\
                  Environment:\n  \
                    STOKE_API_KEYS  comma-separated keys; required unless STOKE_DEV=1\n  \
-                   STOKE_DEV       set to 1 to allow unauthenticated local requests\n\n\
+                   STOKE_DEV       set to 1 to allow unauthenticated local requests\n  \
+                   STOKE_ADMIN_KEY admin credential for /ui and /mcp (not an app key)\n\n\
                  Docs: https://stokegate.com",
                 env!("CARGO_PKG_VERSION")
             );
@@ -205,10 +210,23 @@ async fn main() {
     handle_flags();
     tracing_subscriber::fmt::init();
 
-    let config = Config::load().unwrap_or_else(|e| {
+    let mut config = Config::load().unwrap_or_else(|e| {
         tracing::error!("Config error: {}", e);
         std::process::exit(1);
     });
+    // Runtime-managed keys/app models (`/mcp`). A malformed state file fails
+    // closed: starting with a silently different key set is worse than not
+    // starting.
+    if let Some(path) = config.managed_state_path() {
+        match managed::ManagedStore::open(&path) {
+            Ok(store) => config.managed = Arc::new(store),
+            Err(e) => {
+                tracing::error!("{e}");
+                eprintln!("stoke: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
 
     // Prices are operator config, never guessed. Publish them before the first
     // request can reach the dispatch gate in router::call_provider_hop.
@@ -297,6 +315,15 @@ async fn main() {
     // Key rotation: an `expires_at` key is rejected from that instant on, at
     // request time, so the old key stops working without a restart.
     let auth = Auth::new();
+    auth.attach_managed(Arc::clone(&config.managed));
+    let mcp_state = mcp::McpState::from_env(&config);
+    if std::env::var("STOKE_ADMIN_KEY")
+        .ok()
+        .filter(|k| !k.trim().is_empty())
+        .is_some_and(|k| auth.is_inference_key(&k))
+    {
+        tracing::error!("STOKE_ADMIN_KEY is also an inference key; /mcp will refuse it (use a separate admin key)");
+    }
     for policy in &config.keys {
         if let Some(expiry) = policy.expires_at.as_ref().and_then(|e| e.epoch_secs().ok()) {
             auth.set_expiry(&policy.key, expiry);
@@ -326,6 +353,7 @@ async fn main() {
         builtins: Arc::new(builtins::Builtins::new(builtins_config)),
         subscription_token_resolver: crate::messages::default_subscription_token_resolver(),
         audio: Arc::new(audio::AudioState::default()),
+        mcp: Arc::new(mcp_state),
         #[cfg(feature = "js-plugins")]
         js_plugins,
     };
@@ -333,7 +361,16 @@ async fn main() {
     let addr = format!("{}:{}", state.config.server.host, state.config.server.port);
     tracing::info!("Listening on {}", addr);
 
-    let app = {
+    let app = build_router(state);
+
+    let listener = tokio::net::TcpListener::bind(&addr).await.unwrap();
+    axum::serve(listener, app).await.unwrap();
+}
+
+/// The full HTTP surface: routes, dynamic route profiles, `/mcp` (loopback
+/// binds unless opted in) and the fail-closed auth layer.
+fn build_router(state: AppState) -> Router {
+    {
         let base_router = Router::new()
             .route("/health", get(health))
             .route("/ui", get(ui_page))
@@ -355,6 +392,17 @@ async fn main() {
             .route(audio::TRANSCRIPTIONS_PATH, post(audio::transcriptions))
             .route(audio::SPEECH_PATH, post(audio::speech))
             .route("/v1/routes", get(list_routes));
+        let base_router = if mcp::should_serve(&state.config) {
+            base_router.route(mcp::PATH, axum::routing::any(mcp::endpoint))
+        } else {
+            if state.config.mcp.enabled {
+                tracing::warn!(
+                    "/mcp disabled: [server] host {} is not loopback; set [mcp] allow_non_loopback = true to serve it",
+                    state.config.server.host
+                );
+            }
+            base_router
+        };
 
         // Register dynamic route profiles
         // Each profile with path="/v1/xxx/completions" gets its own endpoint
@@ -378,10 +426,7 @@ async fn main() {
         let router = router.layer(middleware::from_fn_with_state(state.clone(), require_auth));
 
         router.with_state(state)
-    };
-
-    let listener = tokio::net::TcpListener::bind(&addr).await.unwrap();
-    axum::serve(listener, app).await.unwrap();
+    }
 }
 
 async fn health() -> Json<Value> {
@@ -585,6 +630,11 @@ async fn require_auth(State(state): State<AppState>, req: Request, next: Next) -
         return next.run(req).await;
     }
 
+    // Management: admin credential only — never app keys, never dev mode.
+    if path == mcp::PATH {
+        return mcp::authorize(&state, req, next).await;
+    }
+
     if path.starts_with("/ui") {
         let dev_authorized = state.auth.validate(None).is_some();
         let basic_authorized = req
@@ -619,6 +669,7 @@ async fn require_auth(State(state): State<AppState>, req: Request, next: Next) -
     // gateway key can never leak as a provider credential.
     match state.auth.validate_gateway_headers(req.headers()) {
         Some(key) => {
+            mcp::ensure_managed_limits(&state, &key);
             // Endpoint scopes. Keys without `scopes` keep the legacy contract
             // (every text endpoint); audio routes check their own scope and
             // answer in the OpenAI error shape.

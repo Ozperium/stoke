@@ -314,6 +314,7 @@ async fn harness_full(app_extra: &str, extra: &str) -> Harness {
         demo_gate: Arc::default(),
         subscription_token_resolver: crate::messages::default_subscription_token_resolver(),
         audio: Arc::new(AudioState::default()),
+        mcp: Arc::new(crate::mcp::McpState::new(&toml::from_str("[server]\n").unwrap(), None, None)),
         #[cfg(feature = "js-plugins")]
         js_plugins: Arc::new(crate::js_plugins::JsPlugins::load(&[]).unwrap()),
     };

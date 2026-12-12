@@ -662,6 +662,21 @@ pub struct AudioRequestRow {
     pub latency_ms: u64,
 }
 
+/// One `audio_usage_since` group.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AudioUsageRow {
+    pub key_id: String,
+    pub app: Option<String>,
+    pub route: String,
+    pub model: Option<String>,
+    pub status: String,
+    pub requests: u64,
+    pub cost_usd: f64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub audio_seconds: f64,
+}
+
 #[allow(dead_code)]
 impl Ledger {
     /// Append one audio request row (every request, including refusals).
@@ -715,6 +730,44 @@ impl Ledger {
             |r| r.get(0),
         )
         .map_err(|e| format!("ledger: audio seconds read: {e}"))
+    }
+
+    /// Read-only aggregate of audio request rows since `since_epoch`, grouped
+    /// by key id, app, route, model and status (management `usage` tool).
+    /// Never returns request content: the table holds none.
+    pub fn audio_usage_since(&self, since_epoch: i64) -> Result<Vec<AudioUsageRow>, String> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT key_id, app, route, model, status, COUNT(*), COALESCE(SUM(cost_usd), 0),
+                        COALESCE(SUM(input_tokens), 0), COALESCE(SUM(output_tokens), 0),
+                        COALESCE(SUM(audio_seconds), 0)
+                 FROM audio_requests WHERE created_at >= ?1
+                 GROUP BY key_id, app, route, model, status
+                 ORDER BY key_id, app, route, model, status",
+            )
+            .map_err(|e| format!("ledger: audio usage: {e}"))?;
+        let rows = stmt
+            .query_map(params![since_epoch], |r| {
+                Ok(AudioUsageRow {
+                    key_id: r.get(0)?,
+                    app: r.get(1)?,
+                    route: r.get(2)?,
+                    model: r.get(3)?,
+                    status: r.get(4)?,
+                    requests: r.get::<_, i64>(5)?.max(0) as u64,
+                    cost_usd: r.get(6)?,
+                    input_tokens: r.get::<_, i64>(7)?.max(0) as u64,
+                    output_tokens: r.get::<_, i64>(8)?.max(0) as u64,
+                    audio_seconds: r.get(9)?,
+                })
+            })
+            .map_err(|e| format!("ledger: audio usage: {e}"))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|e| format!("ledger: audio usage row: {e}"))?);
+        }
+        Ok(out)
     }
 
     /// Number of audio request rows (tests and operator checks).

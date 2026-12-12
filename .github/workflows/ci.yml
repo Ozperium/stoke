@@ -100,6 +100,9 @@ jobs:
       - name: Smoke — Claude Code and Codex launchers
         run: ./scripts/smoke_client_run.sh
 
+      - name: Smoke — MCP management (auth, both protocol eras, key lifecycle, stdio bridge)
+        run: python3 scripts/smoke_mcp.py target/debug/stoke target/debug/stoke-cli
+
       - name: Smoke — cache policy and A1 identity
         run: STOKE_BIN=target/debug/stoke python3 scripts/smoke_cache_identity.py
 

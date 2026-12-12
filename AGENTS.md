@@ -27,6 +27,7 @@ CI (`.github/workflows/ci.yml`) runs the test suite and all five smoke harnesses
 - `src/responses.rs` — the OpenAI `/v1/responses` endpoint.
 - `src/audio.rs` — the OpenAI `/v1/audio/transcriptions` and `/v1/audio/speech` endpoints (see `docs/audio.md`).
 - `src/client_run.rs` — `stoke run claude|codex` child-process launchers.
+- `src/mcp.rs`, `src/managed.rs` — the `/mcp` management endpoint and its digest-only state file (see `docs/mcp.md`).
 - `src/config.rs`, `src/cache.rs`, `src/failover.rs`, `src/router.rs`, `src/cli.rs`.
 - `scripts/` — smoke harnesses and a mock Ollama.
 - `landing/` — the marketing site (Cloudflare Pages) and the POSIX `install.sh`.

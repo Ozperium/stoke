@@ -351,6 +351,7 @@ The registry polls both nodes and places each request on whichever machine has t
 | `GET /v1/cache` | Cache statistics (exact + semantic layers). |
 | `GET /v1/pricing` | The pricing table used for cost calculation. |
 | `GET /v1/routes` | Configured route profiles. |
+| `POST /mcp` | MCP management endpoint for agents (protocol 2026-07-28 and 2025-era clients). Admin credential only; app keys get `403`. See [agent management](#agent-management-mcp). |
 
 ### Native audio
 
@@ -364,6 +365,17 @@ The registry polls both nodes and places each request on whichever machine has t
 - **Limits.** Uploads over the limit get `413` before any provider traffic. Concurrency, requests per minute and audio seconds per day can be capped per key and per app.
 
 Configuration, pricing, errors and limits: [docs/audio.md](docs/audio.md). Proof: `./scripts/smoke_audio.sh`.
+
+### Agent management (MCP)
+
+An agent can manage the gateway over the [Model Context Protocol](https://modelcontextprotocol.io/): `POST /mcp` (Streamable HTTP) or `stoke-cli mcp` (stdio, forwarding to the same endpoint).
+
+- **Protocol.** Revision 2026-07-28 (stateless, `server/discover`, `Mcp-Method`/`Mcp-Name` headers) and the initialize-based 2025-11-25/2025-06-18/2025-03-26 revisions on the same endpoint. Checked against the official MCP Python SDK v2 in both eras.
+- **Auth.** A separate admin credential: `STOKE_ADMIN_KEY` (read + write), `STOKE_ADMIN_READ_KEY` (read only) or `[admin] keys` (SHA-256 digests). No credential → `401`; an app key → `403`. Served only on loopback binds unless `[mcp] allow_non_loopback = true`.
+- **Tools.** `status`, `list_models`, `list_routes`, `budget`, `usage`, `list_apps_and_keys` (read); `create_key`, `revoke_key`, `set_app_models` (write). No tool returns secrets or request content.
+- **Changes.** Created keys and app model overrides are stored digest-only in `stoke.managed.json` (atomic writes, `0600`) and apply to the next request without a restart. `stoke.toml` and the budget ledger are never modified; TOML keys are read-only here. Each change is appended to an audit log without secrets.
+
+Details: [docs/mcp.md](docs/mcp.md). Proof: `python3 scripts/smoke_mcp.py`.
 
 ## Scope: what Stoke cannot do
 
@@ -385,6 +397,8 @@ cargo test                       # unit + integration tests
 ./scripts/smoke_audio.sh         # audio transcription/speech: byte-identical forwarding,
                                  # 413 before upstream, scopes/expiry, privacy grep, ledger rows
 ./scripts/smoke_client_run.sh    # Claude Code/Codex launcher environment and argv
+python3 scripts/smoke_mcp.py     # /mcp: auth (401/403), both protocol eras, create key ->
+                                 # /v1/responses -> restart -> revoke -> 401, stdio bridge
 ./scripts/smoke.sh               # mocks two Ollama nodes: proves discovery, warm-first
                                  # placement, streaming in-flight accounting, failover
                                  # when the warm node dies, and health-based exclusion

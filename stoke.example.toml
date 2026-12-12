@@ -246,6 +246,17 @@ tier = "local"
 # Global webhook/JS policy hooks require Chat Completions. Native Messages,
 # Responses, and Messages bridge aliases refuse configured global hooks.
 # Streams refuse mandatory output hooks/scripts; use nonstream Chat instead.
+# Agent management over MCP (docs/mcp.md). POST /mcp needs an admin credential:
+# STOKE_ADMIN_KEY (read + write), STOKE_ADMIN_READ_KEY (read only), or digests here.
+# App keys are refused (403). Served on loopback binds only unless opted in.
+# [mcp]
+# enabled = true
+# allow_non_loopback = false
+# state_path = "stoke.managed.json"  # managed keys/app overrides; relative to this file
+#
+# [admin]
+# keys = [{ name = "ops", sha256 = "<printf %s \"$KEY\" | shasum -a 256>", scopes = ["read"] }]
+
 # Operator UI: set a separate, nonempty STOKE_ADMIN_KEY (Basic-auth password).
 # Inference keys cannot access /ui. Demo additionally requires an explicit
 # x-stoke-key inference credential; the browser UI does not supply one.

@@ -34,6 +34,7 @@ not a promise that a provider or published binary is available.
 | HTTP webhooks | `[plugins]` URL arrays | Sequential pre/filter/post hooks; required hooks fail closed; native protocol paths and streams reject unsupported mandatory-hook configurations. Non-HTTP and metadata destinations rejected; this is not an OS sandbox | `cargo test --locked`; see `docs/guides/block-prompt-injection-at-the-gateway.md` |
 | JS/TS plugins | Build `cargo build --features js-plugins`; `[plugins] scripts=[...]` | In-process deno_core/V8, dedicated thread, not sandboxed. Feature-gated and optional; sequential chains have regression coverage. Default prebuilt binaries exclude V8 | `cargo test --locked --features js-plugins` |
 | Headroom | `[plugins.headroom] enabled=true`, numeric loopback URL, `STOKE_HEADROOM_TOKEN` | Responses-only output filter for eligible function outputs; bounds 1 MiB/128, validates transforms, bypasses on invalid/timeout. Optional worker is trusted local code | `cargo test --locked`; `scripts/smoke_headroom.py`; `scripts/smoke_headroom_package.py`; `docs/guides/optional-headroom.md` |
+| MCP management | `POST /mcp` (loopback binds; `[mcp] allow_non_loopback` to widen); `stoke-cli mcp` stdio bridge | Protocol 2026-07-28 plus 2025-era `initialize`. Admin credential only (app key → 403). Nine tools: status, models, routes, budget, usage, apps/keys (read); create/revoke key, set app audio models (write). Managed keys digest-only in `stoke.managed.json`; TOML keys read-only. Text usage is cumulative per key only | `cargo test --locked mcp::`; `scripts/smoke_mcp.py`; `scripts/mcp_conformance.py` (needs `mcp>=2`) |
 | UI/status | Authenticated `/ui`, `/ui/summary`, `/ui/events`, `/ui/demo`; `/v1/*` status endpoints | Dashboard uses the separate `STOKE_ADMIN_KEY`; demo inference also requires `x-stoke-key`. Tenant budget views are caller-scoped; global receipts are withheld. `/v1/ttft` exists but legacy tracker is not fed by the main request path; node stream performance is separate internal metadata | `cargo test --locked` |
 
 ## Configuration and environment quick reference
@@ -42,7 +43,9 @@ not a promise that a provider or published binary is available.
 |---|---|
 | `STOKE_CONFIG` | Explicit config path; otherwise `./stoke.toml`, then `~/.config/stoke/stoke.toml` |
 | `STOKE_API_KEYS` / `STOKE_DEV` | Protected gateway keys / explicit anonymous local development |
-| `STOKE_ADMIN_KEY` | Separate operator credential for dashboard, assets and event stream; not an inference key |
+| `STOKE_ADMIN_KEY` | Separate operator credential for dashboard, assets and event stream, and read + write `/mcp` management; not an inference key |
+| `STOKE_ADMIN_READ_KEY` | Read-only `/mcp` management credential |
+| `STOKE_MANAGED_PATH` | Managed keys/app overrides state file; default `stoke.managed.json` next to the config |
 | `STOKE_LEDGER_PATH` | SQLite ledger path; default `~/.stoke/ledger.db` |
 | `STOKE_SEMANTIC_CACHE` + `STOKE_EMBED_MODEL` | Enable semantic cache/loop mode; embedding model is required and has no shipped default |
 | `STOKE_LOOP_SEMANTIC_THRESHOLD` | Semantic loop cosine threshold, default 0.85 |
