@@ -15,6 +15,43 @@ const BOUNDARY: &str = "----stoke-test-boundary-5e1";
 struct MockState {
     hits: Arc<AtomicUsize>,
     last: Arc<Mutex<Option<(HeaderMap, Vec<u8>, String)>>>,
+    /// Text-endpoint traffic (path, model, upstream Authorization), kept
+    /// apart from `hits` so audio assertions count audio requests only.
+    text: Arc<Mutex<Vec<(String, String, String)>>>,
+}
+
+/// Minimal upstream for the real text handlers: Chat Completions, Responses
+/// and Anthropic Messages, each answering with usage so metering settles.
+async fn mock_text(
+    State(m): State<MockState>,
+    uri: axum::http::Uri,
+    headers: HeaderMap,
+    axum::Json(body): axum::Json<Value>,
+) -> Response {
+    let model = body["model"].as_str().unwrap_or_default().to_string();
+    let auth = headers
+        .get("authorization")
+        .or_else(|| headers.get("x-api-key"))
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .to_string();
+    m.text.lock().unwrap().push((uri.path().to_string(), model.clone(), auth));
+    let reply = if uri.path().ends_with("/responses") {
+        json!({"id": "resp_mock", "object": "response", "status": "completed", "model": model,
+            "output": [{"type": "message", "id": "msg_mock", "role": "assistant", "status": "completed",
+                "content": [{"type": "output_text", "text": "text-ok", "annotations": []}]}],
+            "usage": {"input_tokens": 5, "output_tokens": 2, "total_tokens": 7}})
+    } else if uri.path().ends_with("/messages") {
+        json!({"id": "msg_mock", "type": "message", "role": "assistant", "model": model,
+            "content": [{"type": "text", "text": "text-ok"}], "stop_reason": "end_turn",
+            "stop_sequence": null, "usage": {"input_tokens": 5, "output_tokens": 2}})
+    } else {
+        json!({"id": "chatcmpl-mock", "object": "chat.completion", "created": 0, "model": model,
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": "text-ok"},
+                "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7}})
+    };
+    axum::Json(reply).into_response()
 }
 
 async fn mock_handler(
@@ -92,6 +129,9 @@ async fn mock() -> (String, MockState) {
     let app = Router::new()
         .route("/v1/audio/transcriptions", post(mock_handler))
         .route("/v1/audio/speech", post(mock_handler))
+        .route("/v1/chat/completions", post(mock_text))
+        .route("/v1/responses", post(mock_text))
+        .route("/v1/messages", post(mock_text))
         .layer(DefaultBodyLimit::disable())
         .with_state(state.clone());
     (serve(app).await, state)
@@ -124,6 +164,16 @@ base_url = "{provider_url}"
 api_key = "provider-secret"
 tier = "cloud"
 models = ["m-ok", "m-400", "m-500", "m-slow", "m-stream", "m-badjson", "m-failover", "m-unpriced", "tts-model", "m-other"]
+
+# Text models for the real chat/responses/messages handlers. Owned-hardware
+# tier, so the process-wide pricer (unset in unit tests) is not consulted.
+[[providers]]
+name = "mock-text"
+type = "openai_compatible"
+base_url = "{provider_url}/v1"
+api_key = "text-provider-secret"
+tier = "local"
+models = ["chat-model", "chat-model-b"]
 
 [pricing.audio."m-ok"]
 audio_input_per_1m = 6.0
@@ -196,6 +246,12 @@ budget_usd = 0.0000001
 key = "free-key"
 scopes = ["audio.transcribe"]
 
+# One app key, no scopes: every endpoint the app has models for.
+[[keys]]
+key = "one-key"
+app = "zoe"
+budget_usd = 100.0
+
 [audio.transcriptions]
 timeout_secs = 1
 audit_log = true
@@ -226,7 +282,7 @@ async fn harness_full(app_extra: &str, extra: &str) -> Harness {
     let config: crate::Config = toml::from_str(&toml_src).expect("test config parses");
     config.validate().expect("test config validates");
     let auth = crate::budget::Auth::with_keys(&[
-        "zoe-key", "zoe-old", "zoe-next", "text-key", "speech-only", "tight-key", "free-key",
+        "zoe-key", "zoe-old", "zoe-next", "text-key", "speech-only", "tight-key", "free-key", "one-key",
     ]);
     for policy in &config.keys {
         if let Some(e) = &policy.expires_at {
@@ -264,7 +320,9 @@ async fn harness_full(app_extra: &str, extra: &str) -> Harness {
     let app = Router::new()
         .route(TRANSCRIPTIONS_PATH, post(transcriptions))
         .route(SPEECH_PATH, post(speech))
-        .route("/v1/chat/completions", post(|| async { "text-ok" }))
+        .route("/v1/chat/completions", post(crate::chat_completions))
+        .route("/v1/responses", post(crate::responses::responses))
+        .route("/v1/messages", post(crate::messages::messages))
         .layer(axum::middleware::from_fn_with_state(state.clone(), crate::require_auth))
         .with_state(state);
     Harness {
@@ -574,6 +632,77 @@ async fn provider_timeout_is_504_provider_400_keeps_code_and_5xx_is_502() {
     assert_eq!(json["error"]["code"], "upstream_error");
 }
 
+// ─── One key for every endpoint ─────────────────────────────────────────
+
+/// A single app key without `scopes` calls Chat Completions, Responses,
+/// Messages, transcriptions and speech; the request's `model` (resolved
+/// through the app's aliases/allowlists on audio) picks the model and the
+/// provider. Real handlers and the real auth middleware, mock upstream.
+#[tokio::test]
+async fn one_app_key_serves_text_and_audio_selected_by_model() {
+    let h = harness().await;
+    let client = reqwest::Client::new();
+    let post_json = |path: &'static str, body: Value| {
+        client
+            .post(format!("{}{path}", h.url))
+            .bearer_auth("one-key")
+            .header("anthropic-version", "2023-06-01")
+            .json(&body)
+            .send()
+    };
+    let user = json!([{"role": "user", "content": "hi"}]);
+
+    let chat = post_json("/v1/chat/completions",
+        json!({"model": "chat-model", "max_tokens": 16, "messages": user})).await.unwrap();
+    let status = chat.status();
+    let body = chat.text().await.unwrap();
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["choices"][0]["message"]["content"], "text-ok");
+
+    let responses = post_json("/v1/responses",
+        json!({"model": "chat-model", "max_output_tokens": 16, "input": "hi"})).await.unwrap();
+    assert_eq!(responses.status(), 200);
+    assert_eq!(responses.json::<Value>().await.unwrap()["output"][0]["content"][0]["text"], "text-ok");
+
+    let messages = post_json("/v1/messages",
+        json!({"model": "chat-model-b", "max_tokens": 16, "messages": user})).await.unwrap();
+    assert_eq!(messages.status(), 200);
+    assert_eq!(messages.json::<Value>().await.unwrap()["content"][0]["text"], "text-ok");
+
+    // Same key on both audio routes, model chosen by the alias in `model`.
+    let stt = post_multipart(&h, "one-key", zoe_body("zoe-stt")).await;
+    assert_eq!(stt.status(), 200);
+    assert!(stt.json::<Value>().await.unwrap()["text"].as_str().unwrap().starts_with("hello "));
+    let (_, received, path) = h.mock.last.lock().unwrap().clone().unwrap();
+    assert_eq!(path, "/v1/audio/transcriptions");
+    assert!(find(&received, b"m-ok", 0).is_some(), "alias resolved to the allowlisted model");
+    let tts = post_json(SPEECH_PATH,
+        json!({"model": "zoe-tts", "input": "Dzień dobry", "voice": "alloy"})).await.unwrap();
+    assert_eq!(tts.status(), 200);
+    assert_eq!(tts.bytes().await.unwrap().as_ref(), b"ID3-chunk-1-chunk-2-chunk-3");
+    assert_eq!(hits(&h), 2, "two audio upstream requests");
+
+    // Every text request reached the provider for the requested model with
+    // the provider credential, never the gateway key.
+    let text = h.mock.text.lock().unwrap().clone();
+    let seen: Vec<(&str, &str)> = text.iter().map(|(p, m, _)| (p.as_str(), m.as_str())).collect();
+    assert_eq!(
+        seen,
+        [
+            ("/v1/chat/completions", "chat-model"),
+            ("/v1/responses", "chat-model"),
+            ("/v1/chat/completions", "chat-model-b"),
+        ]
+    );
+    assert!(text.iter().all(|(_, _, auth)| !auth.contains("one-key")), "{text:?}");
+
+    // The app allowlist still binds audio: a text model is not an audio model.
+    let (status, json) = error_code(post_multipart(&h, "one-key", zoe_body("chat-model")).await).await;
+    assert_eq!(status, 403);
+    assert_eq!(json["error"]["code"], "model_not_allowed");
+    assert_eq!(hits(&h), 2);
+}
+
 // ─── Acceptance 8: rotation, scopes, speech ─────────────────────────────
 
 #[tokio::test]
@@ -604,6 +733,8 @@ async fn scopes_gate_audio_and_text_endpoints() {
         client
             .post(format!("{}/v1/chat/completions", h.url))
             .bearer_auth(key)
+            .json(&json!({"model": "chat-model", "max_tokens": 16,
+                "messages": [{"role": "user", "content": "hi"}]}))
             .send()
     };
     assert_eq!(chat("text-key").await.unwrap().status(), 200, "legacy keys keep text endpoints");

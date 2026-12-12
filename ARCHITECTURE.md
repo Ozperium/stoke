@@ -487,8 +487,8 @@ Environment variables (server):
 | `POST /v1/chat/completions` | required | OpenAI-compatible chat, SSE streaming, `tool_calls` passthrough |
 | `POST /v1/messages` | required | Anthropic Messages native passthrough, plus explicitly selected local Chat/Codex bridge aliases; native provider/translation feature limits apply |
 | `POST /v1/responses` | required | Native OpenAI Responses JSON/SSE passthrough; metered usage is charged from `response.completed`; subscription traffic is not dollar-metered |
-| `POST /v1/audio/transcriptions` | required + `audio.transcribe` scope | Native OpenAI transcription: multipart forwarded byte-for-byte, provider body/SSE returned unchanged; see [Native audio endpoints](#native-audio-endpoints) |
-| `POST /v1/audio/speech` | required + `audio.speech` scope | Native OpenAI speech: provider audio streamed with its `Content-Type` |
+| `POST /v1/audio/transcriptions` | required + `audio.transcribe` (implicit for app keys whose app lists a transcription model) | Native OpenAI transcription: multipart forwarded byte-for-byte, provider body/SSE returned unchanged; see [Native audio endpoints](#native-audio-endpoints) |
+| `POST /v1/audio/speech` | required + `audio.speech` (implicit for app keys whose app lists a speech model) | Native OpenAI speech: provider audio streamed with its `Content-Type` |
 | `POST <route profile paths>` | required | Same handler with the profile's pinned defaults |
 | `GET /ui` | required | Embedded control-room UI; browser Basic Auth uses a Stoke API key as password |
 | `POST /ui/demo` | required | Five-request enforcement demo |
@@ -515,9 +515,13 @@ the implemented command; use the binary that owns the command (`stoke-cli login-
    OpenAI error shape, and a failed auth still writes a ledger row (key id `-`). Expired
    `[[keys]] expires_at` keys are rejected inside `Auth::validate`. Every endpoint funnels
    through that check, so a rotated key stops working everywhere at its expiry, with no restart.
-2. **Scope.** The key must hold `audio.transcribe` / `audio.speech`. Keys without `scopes` keep
-   the legacy contract (text only). Keys with `scopes` are exact, and `require_auth` enforces
-   `text` on the other inference paths.
+2. **Scope.** `Config::key_allows_scope` is the single decision for every inference path. A key
+   without `scopes` may use every endpoint its models support: text always, plus
+   `audio.transcribe` / `audio.speech` when its `[apps.<app>]` lists models for that endpoint,
+   so one app key serves chat, messages, responses and audio, selected by `model`. Keys with
+   neither `app` nor `scopes` keep the legacy contract (text only). Explicit `scopes` are an
+   exact restriction, and `require_auth` enforces `text` on the other inference paths.
+   `realtime` is never implicit.
 3. **Size.** `Content-Length` is checked against `max_upload_bytes`. The body is then read
    into memory while counting bytes (chunked uploads included), so oversize is `413` with no
    provider traffic. Nothing is spilled to disk. The handler reads the raw body stream, so

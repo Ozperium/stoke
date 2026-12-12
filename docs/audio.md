@@ -57,8 +57,7 @@ response cache, coalescer or loop detector.
 ```toml
 [[keys]]
 key = "zoe-2026-12"                 # must also be listed in STOKE_API_KEYS
-app = "zoe"
-scopes = ["audio.transcribe", "audio.speech"]
+app = "zoe"                         # no scopes: text + every audio endpoint [apps.zoe] has models for
 budget_usd = 5.0
 rate_limit_rpm = 30                 # durable, per key (existing)
 max_concurrent = 2                  # audio requests in flight, per key
@@ -67,16 +66,24 @@ audio_seconds_per_day = 3600        # per key, UTC day
 [[keys]]                            # the key being rotated out
 key = "zoe-2026-11"
 app = "zoe"
-scopes = ["audio.transcribe", "audio.speech"]
 expires_at = "2026-12-31T00:00:00Z" # or a Unix timestamp; 401 from then on
 ```
 
-- **Scopes are backwards compatible.** A key with no `scopes` (or with no
-  `[[keys]]` entry) keeps its current contract: every text endpoint (chat,
-  messages, responses, route profiles), and no audio or realtime endpoint. A key
-  with `scopes` may use exactly the listed ones: `text`, `audio.transcribe`,
-  `audio.speech`, `realtime`. Read-only status endpoints (`GET /v1/models`, ...)
-  need only a valid key.
+- **One key for text and audio.** A key bound to an app and without
+  `scopes` may use every endpoint its models support: the text endpoints
+  (chat, messages, responses, route profiles) always, `audio.transcribe` when
+  `[apps.<app>] transcriptions` is non-empty and `audio.speech` when `speech`
+  is non-empty. The request's `model` field selects the model (through the
+  app's aliases and allowlists on the audio routes), so clients never need a
+  separate audio key. Text model routing is unchanged by apps.
+- **Scopes are an optional restriction.** A key with `scopes` may use exactly
+  the listed ones: `text`, `audio.transcribe`, `audio.speech`, `realtime`
+  (`realtime` is never implicit). For example `scopes = ["audio.transcribe"]`
+  makes a transcription-only key.
+- **Backwards compatible.** A key with neither `app` nor `scopes` (or with no
+  `[[keys]]` entry) keeps its pre-audio contract: every text endpoint and no
+  audio or realtime endpoint. Read-only status endpoints (`GET /v1/models`,
+  ...) need only a valid key.
 - **Rotation.** List both keys and give the old one `expires_at`. Both work
   during the overlap. At the expiry instant the old key is rejected with `401`
   on every endpoint, checked per request with no restart. Adding a brand-new key

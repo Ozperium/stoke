@@ -54,6 +54,13 @@ base_url = "http://127.0.0.1:$PROVIDER_PORT"
 tier = "local"
 models = ["local-whisper"]
 
+[[providers]]
+name = "local-text"
+type = "openai_compatible"
+base_url = "http://127.0.0.1:$PROVIDER_PORT/v1"
+tier = "local"
+models = ["chat-local"]
+
 [pricing.audio."gpt-transcribe"]
 audio_input_per_1m = 6.0
 input_per_1m = 2.5
@@ -95,6 +102,12 @@ expires_at = "2020-01-01T00:00:00Z"
 [[keys]]
 key = "text-only-key"
 
+# One app key, no scopes: text plus every audio endpoint its app has models for.
+[[keys]]
+key = "one-app-key"
+app = "zoe"
+budget_usd = 5.0
+
 [audio.transcriptions]
 timeout_secs = 2
 audit_log = true
@@ -113,7 +126,7 @@ start_stoke() {
         cd "$DATA"
         exec env -i PATH="$PATH" HOME="$DATA" STOKE_CONFIG="$DATA/stoke.toml" \
             STOKE_LEDGER_PATH="$DATA/.stoke/ledger.db" \
-            STOKE_API_KEYS=zoe-key-new,zoe-key-old,text-only-key \
+            STOKE_API_KEYS=zoe-key-new,zoe-key-old,text-only-key,one-app-key \
             OPENAI_API_KEY=provider-secret "$BIN" >>"$DATA/stoke.log" 2>&1
     ) &
     STOKE_PID=$!
@@ -328,6 +341,28 @@ transcribe zoe-key-new zoe-stt; code=$CODE
 [ "$(mock_stat last.model)" = local-whisper ] || fail "alias switch did not reach upstream"
 grep -qi '^x-stoke-route: local-whisper' "$CLIENT/out.headers" || fail "alias switch route"
 echo "ok 3b: alias zoe-stt switched to local-whisper by config only"
+
+# ── 9. One app key: chat, responses, transcription and speech ───────────
+code=$(curl -sS -o "$CLIENT/chat.json" -w '%{http_code}' -H 'authorization: Bearer one-app-key' \
+    -H 'content-type: application/json' \
+    -d '{"model":"chat-local","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}' \
+    "$URL/v1/chat/completions")
+[ "$code" = 200 ] && grep -q text-ok "$CLIENT/chat.json" || fail "one key chat: $code"
+code=$(curl -sS -o "$CLIENT/resp.json" -w '%{http_code}' -H 'authorization: Bearer one-app-key' \
+    -H 'content-type: application/json' \
+    -d '{"model":"chat-local","max_output_tokens":16,"input":"hi"}' "$URL/v1/responses")
+[ "$code" = 200 ] && grep -q text-ok "$CLIENT/resp.json" || fail "one key responses: $code"
+transcribe one-app-key zoe-stt; code=$CODE
+[ "$code" = 200 ] || fail "one key transcription: $code"
+SENT=$((SENT + 1))
+code=$(curl -sS -o "$CLIENT/speech.mp3" -w '%{http_code}' -H 'authorization: Bearer one-app-key' \
+    -H 'content-type: application/json' \
+    -d '{"model":"zoe-tts","input":"Dzien dobry","voice":"alloy"}' "$URL/v1/audio/speech")
+[ "$code" = 200 ] && [ "$(cat "$CLIENT/speech.mp3")" = "ID3-frame-1-frame-2" ] || fail "one key speech: $code"
+[ "$(mock_stat text)" = 2 ] || fail "text upstream count"
+transcribe one-app-key chat-local; code=$CODE
+[ "$code" = 403 ] && [ "$(error_code)" = model_not_allowed ] || fail "text model on audio: $code"
+echo "ok 9: one app key (no scopes) -> chat 200, responses 200, transcription 200, speech 200; text model on audio -> 403"
 
 # ── 5. Ledger: a row with model, units and cost for every request ───────
 sleep 0.3

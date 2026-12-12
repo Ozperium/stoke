@@ -199,8 +199,11 @@ tier = "local"
 
 # Optional key fields (all default off; see docs/audio.md):
 # app = "zoe"                 # bind to [apps.zoe] allowlists/aliases/limits
-# scopes = ["audio.transcribe", "audio.speech"]  # omitted = text endpoints only;
-#                             # when set, exactly these ("text" re-enables chat etc.)
+# scopes = ["audio.transcribe"]  # optional restriction to exactly these endpoints.
+#                             # Omitted: text endpoints, plus each audio endpoint
+#                             # the key's app lists models for (one key, model
+#                             # picked by the request's `model`). No app and no
+#                             # scopes = text endpoints only, as before.
 # expires_at = "2027-01-15T00:00:00Z"  # rotation: rejected (401) from then on, no restart
 # max_concurrent = 2          # audio requests in flight for this key
 # audio_seconds_per_day = 3600

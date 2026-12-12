@@ -45,9 +45,10 @@ pub struct Config {
     pub audio: AudioConfig,
 }
 
-/// Endpoint scopes a `[[keys]]` entry may grant. A key with no `scopes` keeps
-/// the legacy behaviour (text endpoints only); audio and realtime endpoints
-/// always require an explicit scope.
+/// Endpoint scopes a `[[keys]]` entry may grant. Without `scopes`, a key may
+/// use every endpoint its models support (text always; audio when its app
+/// lists models for that endpoint); `scopes` narrows it to exactly the listed
+/// ones. Realtime always requires an explicit scope.
 pub const SCOPE_TEXT: &str = "text";
 pub const SCOPE_AUDIO_TRANSCRIBE: &str = "audio.transcribe";
 pub const SCOPE_AUDIO_SPEECH: &str = "audio.speech";
@@ -452,10 +453,12 @@ pub struct KeyPolicy {
     /// allowlists, aliases and app-wide limits then apply to this key.
     #[serde(default)]
     pub app: Option<String>,
-    /// Endpoint scopes. Omitted = legacy behaviour: text endpoints (chat,
-    /// messages, responses, route profiles) only. When present, the key may
-    /// use exactly these scopes: "text", "audio.transcribe", "audio.speech",
-    /// "realtime".
+    /// Optional endpoint restriction. When present, the key may use exactly
+    /// these scopes: "text", "audio.transcribe", "audio.speech", "realtime".
+    /// Omitted = every endpoint the key's models support: text endpoints
+    /// (chat, messages, responses, route profiles) always, plus each audio
+    /// endpoint for which its `[apps.<app>]` lists at least one model. A key
+    /// without an app keeps the pre-audio contract (text endpoints only).
     #[serde(default)]
     pub scopes: Option<Vec<String>>,
     /// After this instant the key is rejected (401) everywhere, without a
@@ -471,29 +474,32 @@ pub struct KeyPolicy {
     pub audio_seconds_per_day: f64,
 }
 
-impl KeyPolicy {
-    /// Whether this key may use `scope`. Absent scopes keep the pre-scope
-    /// contract: every text endpoint, no audio/realtime endpoint.
-    pub fn allows_scope(&self, scope: &str) -> bool {
-        match &self.scopes {
-            None => scope == SCOPE_TEXT,
-            Some(scopes) => scopes.iter().any(|s| s == scope),
-        }
-    }
-}
-
 impl Config {
     /// The `[[keys]]` policy for a validated gateway key, if any.
     pub fn key_policy(&self, key: &str) -> Option<&KeyPolicy> {
         self.keys.iter().find(|p| p.key == key)
     }
 
-    /// Whether a validated gateway key may use `scope`. Keys with no
-    /// `[[keys]]` entry keep the legacy text-only contract.
+    /// Whether a validated gateway key may use `scope`.
+    ///
+    /// One key serves every endpoint its models support; the request's
+    /// `model` field (and the app's allowlists/aliases) selects the model.
+    /// Explicit `scopes` only narrow that. Keys with no `[[keys]]` entry, or
+    /// with neither `scopes` nor `app`, keep the legacy text-only contract.
+    /// Realtime is never granted implicitly.
     pub fn key_allows_scope(&self, key: &str, scope: &str) -> bool {
-        match self.key_policy(key) {
-            Some(policy) => policy.allows_scope(scope),
-            None => scope == SCOPE_TEXT,
+        let Some(policy) = self.key_policy(key) else {
+            return scope == SCOPE_TEXT;
+        };
+        if let Some(scopes) = &policy.scopes {
+            return scopes.iter().any(|s| s == scope);
+        }
+        let app = policy.app.as_deref().and_then(|name| self.apps.get(name));
+        match scope {
+            SCOPE_TEXT => true,
+            SCOPE_AUDIO_TRANSCRIBE => app.is_some_and(|a| !a.transcriptions.is_empty()),
+            SCOPE_AUDIO_SPEECH => app.is_some_and(|a| !a.speech.is_empty()),
+            _ => false,
         }
     }
 }
@@ -1277,6 +1283,35 @@ port = 8787
         assert!(!c.key_allows_scope("zoe-key-2", SCOPE_TEXT), "explicit scopes are exact");
         assert_eq!(c.apps["zoe"].transcription_aliases["zoe-stt"], "stt-a");
         assert_eq!(c.pricing.audio["stt-a"].per_minute, Some(0.006));
+    }
+
+    #[test]
+    fn app_key_without_scopes_serves_every_endpoint_its_models_support() {
+        let c = cfg(&format!(
+            "{BASE}\n[apps.hermes]\ntranscriptions = [\"stt-a\"]\nspeech = [\"tts-a\"]\n\
+             [apps.notes]\ntranscriptions = [\"stt-a\"]\n\
+             [apps.textonly]\n\
+             [[keys]]\nkey = \"hermes-key\"\napp = \"hermes\"\nbudget_usd = 100.0\n\
+             [[keys]]\nkey = \"notes-key\"\napp = \"notes\"\n\
+             [[keys]]\nkey = \"textonly-key\"\napp = \"textonly\"\n\
+             [[keys]]\nkey = \"narrow-key\"\napp = \"hermes\"\nscopes = [\"text\", \"audio.speech\"]\n"
+        ));
+        c.validate().unwrap();
+        // One key: text plus both audio endpoints, no separate audio key.
+        for scope in [SCOPE_TEXT, SCOPE_AUDIO_TRANSCRIBE, SCOPE_AUDIO_SPEECH] {
+            assert!(c.key_allows_scope("hermes-key", scope), "{scope}");
+        }
+        assert!(!c.key_allows_scope("hermes-key", SCOPE_REALTIME), "realtime is never implicit");
+        // Only the endpoints the app has models for.
+        assert!(c.key_allows_scope("notes-key", SCOPE_TEXT));
+        assert!(c.key_allows_scope("notes-key", SCOPE_AUDIO_TRANSCRIBE));
+        assert!(!c.key_allows_scope("notes-key", SCOPE_AUDIO_SPEECH));
+        assert!(c.key_allows_scope("textonly-key", SCOPE_TEXT));
+        assert!(!c.key_allows_scope("textonly-key", SCOPE_AUDIO_TRANSCRIBE));
+        // Explicit scopes stay an exact, optional restriction.
+        assert!(c.key_allows_scope("narrow-key", SCOPE_TEXT));
+        assert!(c.key_allows_scope("narrow-key", SCOPE_AUDIO_SPEECH));
+        assert!(!c.key_allows_scope("narrow-key", SCOPE_AUDIO_TRANSCRIBE));
     }
 
     #[test]

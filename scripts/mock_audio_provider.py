@@ -11,6 +11,8 @@ Behaviour is selected by the multipart `model` value:
   stt-slow  -> sleeps SLOW_SECS, then answers normally
   otherwise -> JSON transcript (or SSE when stream=true) with token usage
 POST /v1/audio/speech streams audio/mpeg chunks.
+POST /v1/chat/completions and /v1/responses answer a fixed text reply; they are
+counted under "text" only, so audio request counts stay exact.
 """
 import hashlib
 import json
@@ -24,7 +26,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 PHRASE = os.environ.get("MOCK_PHRASE", "PRIVATE-TRANSCRIPT-PHRASE")
 SLOW_SECS = float(os.environ.get("SLOW_SECS", "4"))
 LOCK = threading.Lock()
-STATS = {"count": 0, "transcriptions": 0, "speech": 0, "last": None}
+STATS = {"count": 0, "transcriptions": 0, "speech": 0, "text": 0, "text_models": [], "last": None}
 
 
 def parse_multipart(body, content_type):
@@ -81,6 +83,8 @@ class Handler(BaseHTTPRequestHandler):
                 STATS.update({"count": 0, "transcriptions": 0, "speech": 0, "last": None})
             self._json(200, {"ok": True})
             return
+        if self.path.endswith("/chat/completions") or self.path.endswith("/responses"):
+            return self.text(body)
         with LOCK:
             STATS["count"] += 1
         if self.path.endswith("/audio/speech"):
@@ -136,6 +140,23 @@ class Handler(BaseHTTPRequestHandler):
                 self.wfile.flush()
             return
         self._json(200, {"text": f"Transkrypcja {PHRASE}", "usage": usage})
+
+    def text(self, body):
+        payload = json.loads(body or b"{}")
+        model = payload.get("model")
+        with LOCK:
+            STATS["text"] += 1
+            STATS["text_models"].append(model)
+        if self.path.endswith("/responses"):
+            self._json(200, {"id": "resp_mock", "object": "response", "status": "completed", "model": model,
+                             "output": [{"type": "message", "id": "msg_mock", "role": "assistant", "status": "completed",
+                                         "content": [{"type": "output_text", "text": "text-ok", "annotations": []}]}],
+                             "usage": {"input_tokens": 5, "output_tokens": 2, "total_tokens": 7}})
+            return
+        self._json(200, {"id": "chatcmpl-mock", "object": "chat.completion", "created": 0, "model": model,
+                         "choices": [{"index": 0, "message": {"role": "assistant", "content": "text-ok"},
+                                      "finish_reason": "stop"}],
+                         "usage": {"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7}})
 
     def speech(self, body):
         payload = json.loads(body or b"{}")

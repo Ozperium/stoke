@@ -343,8 +343,8 @@ The registry polls both nodes and places each request on whichever machine has t
 | `POST /v1/chat/completions` | OpenAI-compatible chat, streaming and `tool_calls` included; non-streaming responses carry `stoke_cost` and `stoke_route` (for streams, placement is in the logs and on `/v1/nodes`). |
 | `POST /v1/messages` | Anthropic Messages API — enforced passthrough to a configured `anthropic` provider, including safe `anthropic-*` and `x-claude-code-*` feature headers. Used by `stoke run claude`; cost is in `x-stoke-cost`. |
 | `POST /v1/responses` | OpenAI Responses API — native JSON/SSE passthrough to a configured OpenAI-compatible provider. Used by `stoke run codex`; same auth/budget/rate/loop enforcement, with measured stream usage charged when the stream closes. |
-| `POST /v1/audio/transcriptions` | OpenAI audio transcription (multipart). The body is forwarded byte-for-byte; JSON, text, SRT/VTT or SSE (`stream=true`) is returned unchanged. Requires a key with the `audio.transcribe` scope. See [native audio](docs/audio.md). |
-| `POST /v1/audio/speech` | OpenAI text-to-speech. Provider audio bytes (or SSE) are streamed with the provider's `Content-Type`. Requires the `audio.speech` scope. |
+| `POST /v1/audio/transcriptions` | OpenAI audio transcription (multipart). The body is forwarded byte-for-byte; JSON, text, SRT/VTT or SSE (`stream=true`) is returned unchanged. Allowed for a key whose app lists a transcription model (or with an explicit `audio.transcribe` scope). See [native audio](docs/audio.md). |
+| `POST /v1/audio/speech` | OpenAI text-to-speech. Provider audio bytes (or SSE) are streamed with the provider's `Content-Type`. Allowed for a key whose app lists a speech model (or with an explicit `audio.speech` scope). |
 | `GET /v1/models` | Models declared in provider config, per provider (live per-node inventory is on `/v1/nodes`). |
 | `GET /v1/nodes` | Live node registry: health, pulled/warm models, in-flight counts, latency EWMA. |
 | `GET /v1/budget` | Per-key spend, limits, recent activity, and the receipts ledger (zero-marginal share, cloud list-price counterfactual). |
@@ -357,7 +357,7 @@ The registry polls both nodes and places each request on whichever machine has t
 `/v1/audio/transcriptions` and `/v1/audio/speech` run on the same foundations as the text endpoints, with stricter privacy rules:
 
 - **Privacy.** Audio, transcripts and speech input are held in memory only. They are never written to disk, logged, cached, coalesced or hashed. Webhook and JS hooks do not run on these routes.
-- **Access.** Each key must opt in with an explicit scope (`audio.transcribe`, `audio.speech`). Keys without `scopes` keep their text-only behaviour.
+- **One key for text and audio.** A key bound to an app (`[[keys]] app = "..."`) calls chat, messages, responses *and* the audio endpoints its app has models for; the request's `model` field picks the model. Optional `scopes` narrow a key to exactly the listed endpoints. Keys with neither `app` nor `scopes` keep their text-only behaviour.
 - **Apps.** Keys can be bound to an app (`[apps.<name>]`) that has per-endpoint model allowlists and aliases, so the model can be switched without redeploying the client.
 - **Key rotation.** Two keys can be valid at once. The old key gets `expires_at` and is rejected from that instant, with no restart.
 - **Metering.** Every request, including failed ones, writes a metadata-only row to the durable ledger (`audio_requests`).
