@@ -217,6 +217,17 @@ impl JsPlugins {
     }
 
     fn create_plugin(name: &str, user_code: &str) -> Result<JsPlugin, String> {
+        // V8's default platform uses memory protection keys on PKU-capable
+        // Linux hosts: every thread that uses V8 must descend from the thread
+        // that initialized it. Production has exactly one JS thread, but each
+        // test spawns its own from a libtest worker, and those threads are
+        // siblings, so a later isolate faults (SIGSEGV). Tests therefore
+        // initialize the unprotected platform first; later calls are no-ops.
+        #[cfg(test)]
+        JsRuntime::init_platform(
+            Some(v8::new_unprotected_default_platform(0, false).make_shared()),
+            false,
+        );
         let mut runtime = JsRuntime::new(RuntimeOptions {
             ..Default::default()
         });
