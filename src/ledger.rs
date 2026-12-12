@@ -172,6 +172,30 @@ impl Ledger {
                 id INTEGER PRIMARY KEY CHECK (id = 1),
                 salt BLOB NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS audio_requests (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                request_id TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                app TEXT,
+                key_id TEXT NOT NULL,
+                route TEXT NOT NULL,
+                model TEXT,
+                provider TEXT,
+                status TEXT NOT NULL,
+                http_status INTEGER NOT NULL,
+                error_code TEXT,
+                input_tokens INTEGER,
+                output_tokens INTEGER,
+                audio_seconds REAL,
+                input_chars INTEGER,
+                bytes_in INTEGER NOT NULL DEFAULT 0,
+                mime TEXT,
+                cost_usd REAL NOT NULL DEFAULT 0,
+                estimated INTEGER NOT NULL DEFAULT 0,
+                latency_ms INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE INDEX IF NOT EXISTS audio_requests_key_day ON audio_requests(key_id, created_at);
+            CREATE INDEX IF NOT EXISTS audio_requests_app_day ON audio_requests(app, created_at);
             "#,
         )
         .map_err(|e| format!("ledger: schema: {e}"))?;
@@ -608,6 +632,136 @@ impl Ledger {
         .map_err(|e| format!("ledger: loop write: {e}"))?;
         tx.commit().map_err(|e| format!("ledger: commit: {e}"))?;
         Ok(())
+    }
+}
+
+/// One metered audio request. Metadata only: the schema has no column that
+/// could hold audio, a transcript, a prompt or speech input text.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct AudioRequestRow {
+    pub request_id: String,
+    pub app: Option<String>,
+    /// Salted key id (`Ledger::key_id`), never the secret; "-" when the
+    /// request failed authentication.
+    pub key_id: String,
+    pub route: String,
+    pub model: Option<String>,
+    pub provider: Option<String>,
+    /// "ok", "rejected" (refused before dispatch), "upstream_error", ...
+    pub status: String,
+    pub http_status: u16,
+    pub error_code: Option<String>,
+    pub input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    pub audio_seconds: Option<f64>,
+    pub input_chars: Option<u64>,
+    pub bytes_in: u64,
+    pub mime: Option<String>,
+    pub cost_usd: f64,
+    pub estimated: bool,
+    pub latency_ms: u64,
+}
+
+#[allow(dead_code)]
+impl Ledger {
+    /// Append one audio request row (every request, including refusals).
+    pub fn record_audio_request(&self, row: &AudioRequestRow) -> Result<(), String> {
+        let to_i64 = |v: Option<u64>| v.map(|n| i64::try_from(n).unwrap_or(i64::MAX));
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO audio_requests (request_id, created_at, app, key_id, route, model, provider,
+                 status, http_status, error_code, input_tokens, output_tokens, audio_seconds,
+                 input_chars, bytes_in, mime, cost_usd, estimated, latency_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
+            params![
+                row.request_id,
+                unix_now(),
+                row.app,
+                row.key_id,
+                row.route,
+                row.model,
+                row.provider,
+                row.status,
+                row.http_status,
+                row.error_code,
+                to_i64(row.input_tokens),
+                to_i64(row.output_tokens),
+                row.audio_seconds,
+                to_i64(row.input_chars),
+                i64::try_from(row.bytes_in).unwrap_or(i64::MAX),
+                row.mime,
+                if row.cost_usd.is_finite() { row.cost_usd } else { 0.0 },
+                row.estimated,
+                i64::try_from(row.latency_ms).unwrap_or(i64::MAX),
+            ],
+        )
+        .map_err(|e| format!("ledger: audio request row: {e}"))?;
+        Ok(())
+    }
+
+    /// Audio seconds metered since `since_epoch` for a key id and/or an app
+    /// (both filters apply when both are given).
+    pub fn audio_seconds_since(
+        &self,
+        key_id: Option<&str>,
+        app: Option<&str>,
+        since_epoch: i64,
+    ) -> Result<f64, String> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT COALESCE(SUM(audio_seconds), 0) FROM audio_requests
+             WHERE created_at >= ?1 AND (?2 IS NULL OR key_id = ?2) AND (?3 IS NULL OR app = ?3)",
+            params![since_epoch, key_id, app],
+            |r| r.get(0),
+        )
+        .map_err(|e| format!("ledger: audio seconds read: {e}"))
+    }
+
+    /// Number of audio request rows (tests and operator checks).
+    pub fn audio_request_count(&self) -> Result<i64, String> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row("SELECT COUNT(*) FROM audio_requests", [], |r| r.get(0))
+            .map_err(|e| format!("ledger: audio count: {e}"))
+    }
+
+    /// Audio request rows, oldest first (tests and operator checks).
+    pub fn audio_requests(&self) -> Result<Vec<AudioRequestRow>, String> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT request_id, app, key_id, route, model, provider, status, http_status,
+                        error_code, input_tokens, output_tokens, audio_seconds, input_chars,
+                        bytes_in, mime, cost_usd, estimated, latency_ms
+                 FROM audio_requests ORDER BY id ASC",
+            )
+            .map_err(|e| format!("ledger: audio list: {e}"))?;
+        let rows = stmt
+            .query_map([], |r| {
+                let u = |v: Option<i64>| v.map(|n| n.max(0) as u64);
+                Ok(AudioRequestRow {
+                    request_id: r.get(0)?,
+                    app: r.get(1)?,
+                    key_id: r.get(2)?,
+                    route: r.get(3)?,
+                    model: r.get(4)?,
+                    provider: r.get(5)?,
+                    status: r.get(6)?,
+                    http_status: r.get(7)?,
+                    error_code: r.get(8)?,
+                    input_tokens: u(r.get(9)?),
+                    output_tokens: u(r.get(10)?),
+                    audio_seconds: r.get(11)?,
+                    input_chars: u(r.get(12)?),
+                    bytes_in: r.get::<_, i64>(13)?.max(0) as u64,
+                    mime: r.get(14)?,
+                    cost_usd: r.get(15)?,
+                    estimated: r.get(16)?,
+                    latency_ms: r.get::<_, i64>(17)?.max(0) as u64,
+                })
+            })
+            .map_err(|e| format!("ledger: audio list: {e}"))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("ledger: audio row: {e}"))
     }
 }
 
@@ -1131,6 +1285,48 @@ mod tests {
         ledger.record_spend("k", 0.10, false).unwrap();
         assert_eq!(ledger.spend("k").unwrap(), 0.10);
         assert_eq!(ledger.held("k").unwrap(), 0.70);
+    }
+
+    #[test]
+    fn audio_request_rows_round_trip_and_sum_seconds_per_key_and_app() {
+        let ledger = l();
+        let row = |key: &str, app: Option<&str>, secs: Option<f64>| AudioRequestRow {
+            request_id: "req_x".into(),
+            app: app.map(str::to_string),
+            key_id: key.into(),
+            route: "audio.transcriptions".into(),
+            model: Some("m".into()),
+            provider: Some("p".into()),
+            status: "ok".into(),
+            http_status: 200,
+            input_tokens: Some(10),
+            output_tokens: Some(2),
+            audio_seconds: secs,
+            bytes_in: 1234,
+            mime: Some("audio/ogg".into()),
+            cost_usd: 0.25,
+            latency_ms: 7,
+            ..Default::default()
+        };
+        ledger.record_audio_request(&row("k1", Some("zoe"), Some(30.0))).unwrap();
+        ledger.record_audio_request(&row("k2", Some("zoe"), Some(12.5))).unwrap();
+        ledger.record_audio_request(&row("k1", None, None)).unwrap();
+        assert_eq!(ledger.audio_request_count().unwrap(), 3);
+        assert_eq!(ledger.audio_requests().unwrap()[0], row("k1", Some("zoe"), Some(30.0)));
+        assert_eq!(ledger.audio_seconds_since(Some("k1"), None, 0).unwrap(), 30.0);
+        assert_eq!(ledger.audio_seconds_since(None, Some("zoe"), 0).unwrap(), 42.5);
+        assert_eq!(ledger.audio_seconds_since(None, Some("zoe"), unix_now() + 60).unwrap(), 0.0);
+        // Metadata-only schema: no column could carry audio or transcript text.
+        let conn = ledger.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT name FROM pragma_table_info('audio_requests')").unwrap();
+        let columns: Vec<String> = stmt
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        for forbidden in ["text", "transcript", "prompt", "input", "body", "audio", "content", "key"] {
+            assert!(!columns.iter().any(|c| c == forbidden), "{forbidden} column present: {columns:?}");
+        }
     }
 
     #[test]
