@@ -2,7 +2,7 @@
 
 **A self-hosted gateway for controlling model traffic: hard budget caps, loop detection, and local-first routing.**
 
-Release candidate: `v0.2.3`. See [release notes](docs/releases/v0.2.3.md) for the included fixes and platform limits. Published availability is recorded in [GitHub Releases](https://github.com/Ozperium/stoke/releases); a source checkout alone is not a published binary. MIT licensed. Stoke ships no models or provider credits.
+Latest stable release: [`v0.2.6`](https://github.com/Ozperium/stoke/releases/tag/v0.2.6) (adds the `/mcp` management endpoint; `v0.2.5` added native audio). Published availability is recorded in [GitHub Releases](https://github.com/Ozperium/stoke/releases); a source checkout alone is not a published binary. MIT licensed. Stoke ships no models or provider credits.
 
 ## Why
 
@@ -175,11 +175,13 @@ assigning new IDs to its keys.
 
 The product boundary and the answer to “where do the models come from?” are recorded in [`docs/control-plane-positioning.md`](docs/control-plane-positioning.md). Stoke is a control plane for capacity you attach; it does not ship a hidden model catalogue or provider credits.
 
-This checkout prepares `v0.2.3`. Verify its publication in GitHub Releases and the downloaded asset's checksum before treating it as a deployment artifact. The rolling `nightly` channel is a prerelease, not stable.
+The installer downloads the latest stable release from GitHub Releases and checks the archive against its published `.sha256` when a SHA-256 tool is available. The rolling `nightly` channel is a prerelease, not stable.
 
 ```bash
-curl -sSf https://stokegate.com/install | sh -s -- --version v0.2.3
+curl -sSf https://stokegate.com/install | sh
 ```
+
+To pin a release for reproducible deployments, pass its tag: `sh -s -- --version v0.2.6`.
 
 For main/nightly behavior, use the explicit `--version nightly` channel. To build the checked-out source yourself:
 
@@ -383,7 +385,7 @@ Subscription traffic (e.g. Claude Max/Pro seats) is quota-world, not dollar-worl
 
 ## Stable and nightly scope
 
-The [`v0.2.3` security release notes](docs/releases/v0.2.3.md) identify this candidate's included changes; the published release manifest identifies the exact source revision. Nightly remains a separate prerelease channel. Model IDs are discovered or explicitly configured; Stoke ships no model defaults. Cache identity/policy, bounded exact coalescing, validated retry hints, native Responses/Codex authentication, and optional Headroom are documented source capabilities, but verify the target artifact before deployment. Headroom is disabled by default and only filters eligible Responses function outputs; it does not compress streamed responses or promise general savings. See the [optional Headroom guide](docs/guides/optional-headroom.md).
+The [`v0.2.3` security release notes](docs/releases/v0.2.3.md) describe the security migration below; later releases are listed in [GitHub Releases](https://github.com/Ozperium/stoke/releases), and each published release manifest identifies its exact source revision. Nightly remains a separate prerelease channel. Model IDs are discovered or explicitly configured; Stoke ships no model defaults. Cache identity/policy, bounded exact coalescing, validated retry hints, native Responses/Codex authentication, and optional Headroom are documented source capabilities, but verify the target artifact before deployment. Headroom is disabled by default and only filters eligible Responses function outputs; it does not compress streamed responses or promise general savings. See the [optional Headroom guide](docs/guides/optional-headroom.md).
 
 Security-release migration: configure `STOKE_ADMIN_KEY` separately from `STOKE_API_KEYS` for the operator dashboard (`/ui`, including its event stream). Inference keys no longer grant that global view; dashboard demo inference additionally requires an explicit `x-stoke-key`. Nonzero route `budget_usd`/`rate_limit` settings are rejected rather than silently ignored; move these policies to `[[keys]]` (`budget_usd`, `rate_limit_rpm`). Metered finite-budget keys use single routing and enforced output limits; unsupported media/remote-content workloads or mandatory policy paths fail closed. Pattern-based PII redaction remains opt-in and route-scoped, not comprehensive DLP.
 
