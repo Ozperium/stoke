@@ -61,6 +61,10 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         global CALLS, LAST_BODY, STREAM_OPTIONS_SEEN
         raw = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        if any(header in self.headers for header in
+               ("X-Stoke-Visitor", "X-Ozperium-Visitor", "X-Stoke-Action")):
+            self._json({"error": "gateway IDs must stay private"}, 400)
+            return
         if "chat/completions" not in self.path and "/v1/messages" not in self.path \
                 and "/responses" not in self.path:
             self._json({}, 404)

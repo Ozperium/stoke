@@ -100,6 +100,16 @@ tier = "local"
 # budget_usd = 50.0
 # rate_limit_rpm = 120
 
+# Optional visitor budgets for a trusted application server. See docs/visitors.md.
+# Visitor keys are text-only, even for an app that also serves audio.
+# Send X-Stoke-Visitor and X-Stoke-Action on every text inference call.
+# Set STOKE_VISITOR_LEDGER to an absolute, private file path for restart recovery.
+# [[keys]]
+# key = "replace-with-the-server-key"
+# visitor_daily_actions = 5
+# visitor_max_calls_per_action = 2
+# rate_limit_rpm = 10
+
 # ─── Built-in plugins ────────────────────────────────────────────
 
 # [builtins.prompt_harness]

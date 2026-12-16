@@ -21,6 +21,7 @@ const DEFAULT_SEMANTIC_THRESHOLD: f32 = 0.85;
 
 /// A tracked prompt entry for loop detection.
 struct PromptEntry {
+    visitor: Option<String>,
     hash: String,
     embedding: Vec<f32>,
     timestamp: Instant,
@@ -126,6 +127,7 @@ impl Drop for SpendReservation {
 }
 
 pub struct BudgetGuard {
+    pub visitors: crate::visitors::Visitors,
     /// Durable ledger (ADR 0001). None = memory-only mode (tests); the
     /// gateway always wires one.
     ledger: Option<Arc<crate::ledger::Ledger>>,
@@ -171,6 +173,7 @@ pub struct BudgetGuard {
 impl BudgetGuard {
     pub fn new() -> Self {
         Self {
+            visitors: crate::visitors::Visitors::default(),
             ledger: None,
             spend: RwLock::new(HashMap::new()),
             estimated: RwLock::new(HashMap::new()),
@@ -279,10 +282,28 @@ impl BudgetGuard {
         prompt_hash: &str,
         prompt_text: &str,
     ) -> Result<(), String> {
-        // Check if key is currently loop-blocked
+        self.check_scoped(key, None, prompt_hash, prompt_text).await
+    }
+
+    // Visitors can legitimately use the same template. Keep the loop circuit
+    // independent for each, while charging spend and RPM on the shared key.
+    pub async fn check_scoped(
+        &self,
+        key: &str,
+        visitor: Option<&str>,
+        prompt_hash: &str,
+        prompt_text: &str,
+    ) -> Result<(), String> {
+        let circuit = visitor.unwrap_or(key);
+        if let (Some(_), Some(ledger)) = (visitor, &self.ledger) {
+            let id = ledger.key_id(circuit);
+            if ledger.loop_blocked_until(&id).map_err(|e| format!("ledger: loop check failed: {e}"))?.is_some() {
+                return Err("Loop detected: visitor temporarily blocked".to_string());
+            }
+        }
         {
             let blocked = self.loop_blocked.read().unwrap();
-            if let Some(until) = blocked.get(key) {
+            if let Some(until) = blocked.get(circuit) {
                 if Instant::now() < *until {
                     let remaining = until.duration_since(Instant::now()).as_secs();
                     return Err(format!(
@@ -393,6 +414,9 @@ impl BudgetGuard {
             // Count occurrences: exact hash match OR semantic similarity match
             let mut similar_count = 0usize;
             for e in entries.iter() {
+                if e.visitor.as_deref() != visitor {
+                    continue;
+                }
                 if e.hash == prompt_hash {
                     similar_count += 1;
                 } else if self.semantic_enabled && !embedding.is_empty() && !e.embedding.is_empty()
@@ -406,6 +430,7 @@ impl BudgetGuard {
 
             // Record this request
             entries.push(PromptEntry {
+                visitor: visitor.map(String::from),
                 hash: prompt_hash.to_string(),
                 embedding,
                 timestamp: now,
@@ -415,7 +440,7 @@ impl BudgetGuard {
                 // Trip the circuit breaker — durably first, then in memory,
                 // so a crash right after tripping cannot lose the block.
                 if let Some(ledger) = &self.ledger {
-                    let key_id = ledger.key_id(key);
+                    let key_id = ledger.key_id(circuit);
                     let until_epoch =
                         chrono::Utc::now().timestamp() + self.loop_block_duration.as_secs() as i64;
                     if let Err(e) = ledger.set_loop_block(&key_id, until_epoch) {
@@ -423,10 +448,10 @@ impl BudgetGuard {
                     }
                 }
                 let mut blocked = self.loop_blocked.write().unwrap();
-                blocked.insert(key.to_string(), now + self.loop_block_duration);
+                blocked.insert(circuit.to_string(), now + self.loop_block_duration);
 
-                // Clear history for this key so it starts fresh after the block
-                entries.clear();
+                // Prune this circuit only. Others may be using the same key.
+                entries.retain(|entry| entry.visitor.as_deref() != visitor);
 
                 tracing::warn!(
                     "Loop detected: key {} sent {} similar requests in {}s — blocking for {}s",
@@ -1202,6 +1227,19 @@ mod tests {
             .await
             .is_err());
         assert!(guard.is_loop_blocked(key));
+    }
+
+    #[tokio::test]
+    async fn repeated_templates_are_independent_but_rpm_is_shared() {
+        let guard = BudgetGuard::new();
+        let key = "test-key";
+        guard.set_rate_limit(key, 6);
+        for _ in 0..4 {
+            assert!(guard.check_scoped(key, Some("A"), "template", "").await.is_ok());
+        }
+        assert!(guard.check_scoped(key, Some("A"), "template", "").await.is_err());
+        assert!(guard.check_scoped(key, Some("B"), "template", "").await.is_ok());
+        assert!(guard.check_scoped(key, Some("B"), "new", "").await.unwrap_err().starts_with("Rate limit exceeded"));
     }
 
     #[tokio::test]
