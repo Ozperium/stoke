@@ -183,7 +183,7 @@ Seeing `401` on an unauthenticated call and `429 Loop detected` on the fifth rep
 Grab the binary (static builds for macOS and Linux, checksum-verified, with a source fallback):
 
 ```bash
-curl -sSf https://stokegate.com/install | sh -s -- --version nightly
+curl -sSf https://stokegate.com/install | sh
 ```
 
-A bare `| sh` downloads the latest stable platform archive; `--version nightly` explicitly selects the rolling prerelease. Pin `--version v0.2.3` for this release after verifying its publication and checksum. Source compilation is only the fallback when a platform archive is unavailable. Then `stoke-cli init`, add a `[[keys]]` cap, export `STOKE_API_KEYS`, and route your agent through `127.0.0.1:8787`. Full config reference and source: [github.com/Ozperium/stoke](https://github.com/Ozperium/stoke).
+A bare `| sh` downloads the latest stable platform archive; `--version nightly` explicitly selects the rolling prerelease. To pin a release for reproducible deployments, pass its tag: `sh -s -- --version v0.2.6`. Source compilation is only the fallback when a platform archive is unavailable. Then `stoke-cli init`, add a `[[keys]]` cap, export `STOKE_API_KEYS`, and route your agent through `127.0.0.1:8787`. Full config reference and source: [github.com/Ozperium/stoke](https://github.com/Ozperium/stoke).
