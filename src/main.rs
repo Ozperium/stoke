@@ -25,6 +25,7 @@ mod sse;
 mod stream_fusion;
 mod subscription;
 mod ttft;
+mod visitors;
 
 #[cfg(feature = "js-plugins")]
 mod js_plugins;
@@ -275,6 +276,10 @@ async fn main() {
 
     // Apply per-key enforcement policy from [[keys]] config to the budget guard.
     let mut budget = BudgetGuard::new();
+    budget.visitors = visitors::Visitors::load(&config.keys).unwrap_or_else(|e| {
+        eprintln!("stoke: {e}");
+        std::process::exit(1);
+    });
     // Durable ledger (ADR 0001): spend, holds, rate window, and loop blocks
     // survive restart and crash. Unusable storage fails closed at boot — a
     // gateway that cannot persist its ledger must not pretend to enforce.
@@ -1281,7 +1286,19 @@ async fn chat_completions(
     State(state): State<AppState>,
     headers: axum::http::HeaderMap,
     uri: axum::http::Uri,
-    Json(mut req): Json<ChatCompletionRequest>,
+    Json(req): Json<ChatCompletionRequest>,
+) -> Response {
+    let mut receipt = crate::visitors::Receipt::default();
+    let response = serve_chat_completions(state, headers, uri, req, &mut receipt).await;
+    receipt.attach(response)
+}
+
+async fn serve_chat_completions(
+    state: AppState,
+    headers: axum::http::HeaderMap,
+    uri: axum::http::Uri,
+    mut req: ChatCompletionRequest,
+    receipt: &mut crate::visitors::Receipt,
 ) -> Response {
     // Auth check: gateway identity via x-stoke-key / x-api-key alias, or the
     // legacy Bearer form — matching the global middleware gate above.
@@ -1310,23 +1327,24 @@ async fn chat_completions(
     };
 
     // Budget + rate limit check + loop detection (exact + semantic)
-    if let Err(reason) = state
-        .budget
-        .check_with_prompt(&api_key, &prompt_hash, &prompt_text)
-        .await
-    {
-        record_decision(
-            &state,
-            dashboard::Outcome::Blocked,
-            &req.model,
-            "enforcement",
-            "",
-            reason.clone(),
-            0.0,
-            0,
-        );
-        return (StatusCode::TOO_MANY_REQUESTS, reason).into_response();
-    }
+    *receipt = match state.budget.visitors.admit(
+        &state.budget, &api_key, &headers, &prompt_hash, &prompt_text,
+        |reason| {
+            record_decision(
+                &state,
+                dashboard::Outcome::Blocked,
+                &req.model,
+                "enforcement",
+                "",
+                reason.to_string(),
+                0.0,
+                0,
+            );
+        },
+    ).await {
+        Ok(admitted) => admitted,
+        Err(response) => return response,
+    };
 
     // Federation hop count: >= 1 means this request already crossed a Stoke
     // gateway. Federated (type = "stoke") providers are then excluded from
@@ -1777,9 +1795,8 @@ async fn chat_completions(
     // (`cache_key` is None for streams, so this is a no-op on the streaming path.)
     // Check cache for single routing at temp=0 (deterministic requests only)
     // Two-layer: exact match (hash) + semantic match (embedding similarity).
-    // Scoped to (api_key, path): a cached response is a response the caller was
-    // already authorised to receive, and nobody else.
-    let cache_scope = ResponseCache::scope_of(&api_key, path);
+    // Scope both response caching and request coalescing to this visitor.
+    let cache_scope = ResponseCache::scope_of(receipt.cache_scope.as_deref().unwrap_or(&api_key), path);
     let response_cache_policy = route_profile.and_then(|profile| profile.response_cache.as_ref());
     let cache_eligible = routing == "single"
         && !req.stream.unwrap_or(false)
@@ -1891,7 +1908,7 @@ async fn chat_completions(
                 0.0,
                 0,
             );
-            return (StatusCode::TOO_MANY_REQUESTS, reason).into_response();
+            return crate::visitors::refused(reason);
         }
     };
     security::dispatch(&mut reservation);

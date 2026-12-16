@@ -584,5 +584,6 @@ assert abs(k['reserved_usd']) < 1e-9, 'the hold leaked'
 " || fail "/v1/messages did not bill correctly, or leaked its hold"
 
 stop_stoke
+STOKE_BIN="$REPO_DIR/target/debug/stoke" "$REPO_DIR/scripts/smoke_visitors.sh"
 echo
 echo "SPEND FIREWALL SMOKE PASSED ✔ (pricing gate, PII redaction, streamed spend, loop refusal, in-flight holds, served-model billing, boot validation, capped fan-out refusal, unlimited full billing, cache isolation)"

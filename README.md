@@ -16,6 +16,7 @@ Everything below is implemented in this checkout; the proof column in the capabi
 
 ### Enforcement primitives
 
+- **[Visitor budgets](docs/visitors.md)** — a trusted application key can grant each visitor a daily action allowance, with a bounded number of gateway calls per action. Optional local storage preserves these counts across restarts.
 - **Hard budget caps** — per-API-key spend limits in USD, configured per key in a `[[keys]]` TOML table (each key must also be listed in `STOKE_API_KEYS`) and checked at the request path before any provider call. Over the limit, the request is refused with `429 Budget exceeded`, not alerted on. Streamed responses accrue spend too, read from the provider's own usage report as the stream passes.
 - **Rate limiting** — per-key requests-per-minute cap over a sliding 60-second window, set in the same `[[keys]]` table. Enforced on all traffic, streaming included.
 - **Loop detection (circuit breaker)** — exact prompt-hash matching plus optional semantic similarity (embedding cosine). 5 similar requests from one key within 60 seconds blocks that key for 120 seconds, with a reason in the error. It runs on all traffic, streaming included. Thresholds are global constants today; per-key tuning is on the roadmap.

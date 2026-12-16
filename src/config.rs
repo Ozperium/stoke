@@ -517,6 +517,14 @@ pub struct KeyPolicy {
     /// Max requests per rolling 60s window. Omitted or 0 = unlimited.
     #[serde(default)]
     pub rate_limit_rpm: u32,
+    /// Opt-in for a trusted application key. A missing limit preserves the
+    /// ordinary per-key policy. Explicit zero is a configuration error.
+    /// Visitor keys are limited to text, even when their app supports audio.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visitor_daily_actions: Option<u32>,
+    /// Gateway calls allowed under one visitor action ID (default 1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visitor_max_calls_per_action: Option<u32>,
     /// Application this key belongs to (`[apps.<name>]`). Its model
     /// allowlists, aliases and app-wide limits then apply to this key.
     #[serde(default)]
@@ -527,6 +535,7 @@ pub struct KeyPolicy {
     /// (chat, messages, responses, route profiles) always, plus each audio
     /// endpoint for which its `[apps.<app>]` lists at least one model. A key
     /// without an app keeps the pre-audio contract (text endpoints only).
+    /// A visitor key can only declare "text".
     #[serde(default)]
     pub scopes: Option<Vec<String>>,
     /// After this instant the key is rejected (401) everywhere, without a
@@ -603,11 +612,16 @@ impl Config {
     /// `model` field (and the app's allowlists/aliases) selects the model.
     /// Explicit `scopes` only narrow that. Keys with no `[[keys]]` entry, or
     /// with neither `scopes` nor `app`, keep the legacy text-only contract.
-    /// Realtime is never granted implicitly.
+    /// Visitor allowances apply to text only. Realtime is never granted implicitly.
     pub fn key_allows_scope(&self, key: &str, scope: &str) -> bool {
         let Some(policy) = self.key_policy(key) else {
             return scope == SCOPE_TEXT;
         };
+        // An app can acquire audio models at runtime via a managed override.
+        // Never allow such a change to broaden a visitor key's permissions.
+        if policy.visitor_daily_actions.is_some() && scope != SCOPE_TEXT {
+            return false;
+        }
         if let Some(scopes) = &policy.scopes {
             return scopes.iter().any(|s| s == scope);
         }
@@ -726,6 +740,25 @@ impl Config {
         }
         for key in &self.keys {
             if !key.budget_usd.is_finite() || key.budget_usd < 0.0 { return Err("[[keys]] budget_usd must be finite and nonnegative".into()); }
+            if key.visitor_daily_actions.is_none() && key.visitor_max_calls_per_action.is_none() {
+                continue;
+            }
+            if key.visitor_daily_actions.unwrap_or(0) == 0
+                || key.visitor_max_calls_per_action == Some(0)
+            {
+                return Err("Visitor policies require positive visitor_daily_actions and visitor_max_calls_per_action (default 1)".into());
+            }
+            if key.key.trim().is_empty()
+                || key.key.trim() != key.key
+                || self.keys.iter().filter(|p| p.key == key.key).count() != 1
+            {
+                return Err("Visitor policies require a unique, nonempty application key".into());
+            }
+            if let Some(scopes) = &key.scopes {
+                if scopes.iter().any(|scope| scope != SCOPE_TEXT) {
+                    return Err("Visitor policies support only the text scope".into());
+                }
+            }
         }
         self.validate_audio()?;
         self.validate_admin()?;
@@ -1207,6 +1240,61 @@ mod validate_tests {
 host = "127.0.0.1"
 port = 8787
 "#;
+
+    #[test]
+    fn visitor_policies_must_be_unambiguous() {
+        let base = format!("{BASE}\n[[keys]]\nkey = \"trusted\"\n");
+        for invalid in [
+            "visitor_daily_actions = 0",
+            "visitor_max_calls_per_action = 2",
+            "visitor_daily_actions = 1\nvisitor_max_calls_per_action = 0",
+            "visitor_daily_actions = 5\n[[keys]]\nkey = \"trusted\"",
+            "visitor_daily_actions = 5\nscopes = [\"text\", \"audio.transcribe\"]",
+            "visitor_daily_actions = 5\nscopes = [\"audio.speech\"]",
+            "visitor_daily_actions = 5\nscopes = [\"realtime\"]",
+        ] {
+            assert!(cfg(&format!("{base}{invalid}")).validate().is_err());
+        }
+        assert!(cfg(&base).validate().is_ok());
+        assert!(cfg(&format!("{base}visitor_daily_actions = 5")).validate().is_ok());
+    }
+
+    #[test]
+    fn visitor_keys_do_not_inherit_audio_scopes_from_their_app() {
+        let c = cfg(&format!(
+            "{BASE}\n[apps.mixed]\ntranscriptions = [\"stt-a\"]\nspeech = [\"tts-a\"]\n\
+             [[keys]]\nkey = \"trusted\"\napp = \"mixed\"\nvisitor_daily_actions = 5\n\
+             [[keys]]\nkey = \"ordinary\"\napp = \"mixed\"\n"
+        ));
+        c.validate().unwrap();
+        assert!(c.key_allows_scope("trusted", SCOPE_TEXT));
+        for scope in [SCOPE_AUDIO_SPEECH, SCOPE_AUDIO_TRANSCRIBE] {
+            assert!(!c.key_allows_scope("trusted", scope));
+            assert!(c.key_allows_scope("ordinary", scope));
+        }
+    }
+
+    #[test]
+    fn visitor_allowance_preserves_key_limits_and_scopes() {
+        let c = cfg(&format!(
+            "{BASE}\n[apps.portfolio]\n[[keys]]\nkey = \"trusted\"\napp = \"portfolio\"\n\
+             scopes = [\"text\"]\nbudget_usd = 30.0\nrate_limit_rpm = 10\n\
+             visitor_daily_actions = 5\nvisitor_max_calls_per_action = 2\n\
+             [[keys]]\nkey = \"ordinary\"\n"
+        ));
+        c.validate().unwrap();
+        let key = c.key_policy("trusted").unwrap();
+        assert_eq!(key.app.as_deref(), Some("portfolio"));
+        assert_eq!(key.visitor_daily_actions, Some(5));
+        assert_eq!(key.visitor_max_calls_per_action, Some(2));
+        assert_eq!(key.rate_limit_rpm, 10);
+        assert_eq!(key.budget_usd, 30.0);
+        assert!(c.key_allows_scope("trusted", SCOPE_TEXT));
+        assert!(!c.key_allows_scope("trusted", SCOPE_AUDIO_SPEECH));
+        let ordinary = c.key_policy("ordinary").unwrap();
+        assert_eq!(ordinary.visitor_daily_actions, None);
+        assert_eq!(ordinary.visitor_max_calls_per_action, None);
+    }
 
     #[test]
     fn a_provider_without_a_tier_is_rejected_at_boot() {

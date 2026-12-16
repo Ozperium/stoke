@@ -103,7 +103,18 @@ fn record_metered_decision(
 pub async fn responses(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(mut body): Json<Value>,
+    Json(body): Json<Value>,
+) -> Response {
+    let mut receipt = crate::visitors::Receipt::default();
+    let response = serve_responses(state, headers, body, &mut receipt).await;
+    receipt.attach(response)
+}
+
+async fn serve_responses(
+    state: AppState,
+    headers: HeaderMap,
+    mut body: Value,
+    receipt: &mut crate::visitors::Receipt,
 ) -> Response {
     let api_key = match validate_gateway_headers(&state.auth, &headers) {
         Some(key) => key,
@@ -145,13 +156,13 @@ pub async fn responses(
         hash.update(prompt_text.as_bytes());
         hex::encode(hash.finalize())
     };
-    if let Err(reason) = state
-        .budget
-        .check_with_prompt(&api_key, &prompt_hash, &prompt_text)
-        .await
-    {
-        return (StatusCode::TOO_MANY_REQUESTS, reason).into_response();
-    }
+    *receipt = match state.budget.visitors.admit(
+        &state.budget, &api_key, &headers, &prompt_hash, &prompt_text,
+        |_| {},
+    ).await {
+        Ok(admitted) => admitted,
+        Err(response) => return response,
+    };
 
     let provider = match responses_provider_for_model(&state.config.providers, &model) {
         Some(provider) => provider,
@@ -217,7 +228,7 @@ pub async fn responses(
             crate::cost::global().max_cost(&model, input_bound, max_output_tokens) * copies as f64,
         ) {
             Ok(reservation) => reservation,
-            Err(reason) => return (StatusCode::TOO_MANY_REQUESTS, reason).into_response(),
+            Err(reason) => return crate::visitors::refused(reason),
         }
     };
 

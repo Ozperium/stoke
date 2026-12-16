@@ -334,6 +334,17 @@ pub async fn messages(
     headers: HeaderMap,
     Json(req): Json<Value>,
 ) -> Response {
+    let mut receipt = crate::visitors::Receipt::default();
+    let response = serve_messages(state, headers, req, &mut receipt).await;
+    receipt.attach(response)
+}
+
+async fn serve_messages(
+    state: AppState,
+    headers: HeaderMap,
+    req: Value,
+    receipt: &mut crate::visitors::Receipt,
+) -> Response {
     // Auth: split the gateway identity from the upstream credential. The
     // global middleware already gated this, but we re-validate to recover the
     // key string for per-key budget/loop accounting.
@@ -454,25 +465,26 @@ pub async fn messages(
         h.update(prompt_text.as_bytes());
         hex::encode(h.finalize())
     };
-    if let Err(reason) = state
-        .budget
-        .check_with_prompt(&api_key, &prompt_hash, &prompt_text)
-        .await
-    {
-        if !subscription {
-            crate::record_decision(
-                &state,
-                crate::dashboard::Outcome::Blocked,
-                &model,
-                "anthropic",
-                "",
-                reason.clone(),
-                0.0,
-                0,
-            );
-        }
-        return (StatusCode::TOO_MANY_REQUESTS, reason).into_response();
-    }
+    *receipt = match state.budget.visitors.admit(
+        &state.budget, &api_key, &headers, &prompt_hash, &prompt_text,
+        |reason| {
+            if !subscription {
+                crate::record_decision(
+                    &state,
+                    crate::dashboard::Outcome::Blocked,
+                    &model,
+                    "anthropic",
+                    "",
+                    reason.to_string(),
+                    0.0,
+                    0,
+                );
+            }
+        },
+    ).await {
+        Ok(admitted) => admitted,
+        Err(response) => return response,
+    };
 
     if let Some(crate::model_alias::AliasTarget::Codex { .. }) = alias.as_ref() {
         return forward_codex_messages(&state, provider, &requested_model, &req, stream).await;
@@ -523,7 +535,7 @@ pub async fn messages(
                     0.0,
                     0,
                 );
-                return (StatusCode::TOO_MANY_REQUESTS, reason).into_response();
+                return crate::visitors::refused(reason);
             }
         }
     };

@@ -93,6 +93,8 @@ impl ManagedKey {
             key: secret.to_string(),
             budget_usd: self.budget_usd,
             rate_limit_rpm: self.rate_limit_rpm,
+            visitor_daily_actions: None,
+            visitor_max_calls_per_action: None,
             app: Some(self.app.clone()),
             scopes: self.scopes.clone(),
             expires_at: self.expires_at.map(ExpiresAt::Unix),
