@@ -2,7 +2,7 @@
 
 **A self-hosted gateway for controlling model traffic: hard budget caps, loop detection, and local-first routing.**
 
-Latest stable release: [`v0.2.6`](https://github.com/Ozperium/stoke/releases/tag/v0.2.6) (adds the `/mcp` management endpoint; `v0.2.5` added native audio). Published availability is recorded in [GitHub Releases](https://github.com/Ozperium/stoke/releases); a source checkout alone is not a published binary. MIT licensed. Stoke ships no models or provider credits.
+Latest stable release: [`v0.2.7`](https://github.com/Ozperium/stoke/releases/tag/v0.2.7) (adds [daily visitor budgets](docs/visitors.md) and prompt-cache-friendly Responses requests; `v0.2.6` added the `/mcp` management endpoint). Published availability is recorded in [GitHub Releases](https://github.com/Ozperium/stoke/releases); a source checkout alone is not a published binary. MIT licensed. Stoke ships no models or provider credits.
 
 ## Why
 
@@ -182,7 +182,7 @@ The installer downloads the latest stable release from GitHub Releases and check
 curl -sSf https://stokegate.com/install | sh
 ```
 
-To pin a release for reproducible deployments, pass its tag: `sh -s -- --version v0.2.6`.
+To pin a release for reproducible deployments, pass its tag: `sh -s -- --version v0.2.7`.
 
 For main/nightly behavior, use the explicit `--version nightly` channel. To build the checked-out source yourself:
 
