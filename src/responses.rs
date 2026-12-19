@@ -58,6 +58,13 @@ pub fn response_emits_cost_header(provider: &ProviderConfig) -> bool {
 pub const BILLING_MODE_HEADER: &str = "x-stoke-billing-mode";
 pub const SUBSCRIPTION_BILLING_MODE: &str = "chatgpt_subscription";
 
+/// Cached and total input tokens of a Responses answer, when reported.
+fn cached_input(response: &Value) -> Option<(u64, u64)> {
+    let usage = response.get("usage")?;
+    let cached = usage.get("input_tokens_details")?.get("cached_tokens")?.as_u64()?;
+    Some((cached, usage.get("input_tokens")?.as_u64()?))
+}
+
 fn with_headroom_status(mut response: Response, status: crate::plugins::HeadroomStatus) -> Response {
     response.headers_mut().insert(
         "x-stoke-headroom",
@@ -107,7 +114,42 @@ pub async fn responses(
 ) -> Response {
     let mut receipt = crate::visitors::Receipt::default();
     let response = serve_responses(state, headers, body, &mut receipt).await;
-    receipt.attach(response)
+    receipt.attach(api_error(response).await)
+}
+
+/// Responses clients parse errors as `{"error": {...}}`. A plain-text refusal
+/// produced by Stoke (or a plain-text upstream body) is wrapped in that shape;
+/// a JSON error body is kept. Status and headers are unchanged.
+async fn api_error(response: Response) -> Response {
+    let status = response.status();
+    let plain = response
+        .headers()
+        .get(CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_none_or(|value| value.starts_with("text/plain"));
+    if status.is_success() || !plain {
+        return response;
+    }
+    let (mut parts, body) = response.into_parts();
+    let bytes = axum::body::to_bytes(body, 64 * 1024).await.unwrap_or_default();
+    let error = match serde_json::from_slice::<Value>(&bytes) {
+        Ok(value) if value.get("error").is_some() => value,
+        _ => {
+            let kind = match status.as_u16() {
+                401 => "authentication_error",
+                403 => "permission_error",
+                429 => "rate_limit_error",
+                400..=499 => "invalid_request_error",
+                _ => "api_error",
+            };
+            serde_json::json!({"error": {
+                "message": String::from_utf8_lossy(&bytes), "type": kind, "code": null, "param": null,
+            }})
+        }
+    };
+    parts.headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    parts.headers.remove(axum::http::header::CONTENT_LENGTH);
+    Response::from_parts(parts, Body::from(error.to_string()))
 }
 
 async fn serve_responses(
@@ -361,10 +403,10 @@ async fn serve_responses(
             crate::dashboard::Outcome::Failed
         },
         &model,
-        if status.is_success() {
-            "Responses API response"
-        } else {
-            "Responses API upstream rejected the request"
+        match (status.is_success(), cached_input(&response_body)) {
+            (true, Some((cached, input))) => format!("Responses API response · {cached} of {input} input tokens cached"),
+            (true, None) => "Responses API response".to_string(),
+            (false, _) => "Responses API upstream rejected the request".to_string(),
         },
         cost_usd,
         started.elapsed().as_millis() as u64,
@@ -609,7 +651,7 @@ fn openai_request(
         .post(url)
         .bearer_auth(provider.resolve_api_key())
         .header("content-type", "application/json")
-        .json(body);
+        .json(&cacheable_instructions(url, body));
 
     for (name, value) in inbound {
         let name = name.as_str();
@@ -626,6 +668,32 @@ fn openai_request(
         }
     }
     request
+}
+
+/// OpenAI defines Responses `instructions` as a leading developer message, but
+/// gpt-6.2-sol never serves that field from the prompt cache while the same
+/// message is cached. For the OpenAI API, send them as that message, built the
+/// same way every time, so an identical client prefix stays identical upstream.
+/// Other OpenAI-compatible servers get the body unchanged.
+fn cacheable_instructions(url: &str, body: &Value) -> Value {
+    let openai = reqwest::Url::parse(url).is_ok_and(|url| url.host_str() == Some("api.openai.com"));
+    let instructions = body.get("instructions").and_then(Value::as_str).filter(|text| !text.is_empty());
+    let (true, Some(instructions), Some(fields)) = (openai, instructions, body.as_object()) else {
+        return body.clone();
+    };
+    let developer = serde_json::json!({
+        "role": "developer",
+        "content": [{"type": "input_text", "text": instructions}],
+    });
+    let input = match body.get("input") {
+        Some(Value::Array(items)) => std::iter::once(developer).chain(items.iter().cloned()).collect(),
+        Some(text) => vec![developer, serde_json::json!({"role": "user", "content": text})],
+        None => vec![developer],
+    };
+    let mut out = fields.clone();
+    out.remove("instructions");
+    out.insert("input".into(), Value::Array(input));
+    Value::Object(out)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -740,11 +808,14 @@ fn build_codex_request(
         {
             continue;
         }
+        // session_id/conversation_id route the subscription backend's prompt cache.
         if name.starts_with("openai-")
             || name.starts_with("x-openai-")
             || name.starts_with("x-codex-")
             || name == "originator"
             || name == "version"
+            || name == "session_id"
+            || name == "conversation_id"
         {
             request = request.header(name, value);
         }
@@ -905,6 +976,90 @@ mod tests {
         assert_eq!(request.headers()["x-codex-turn-metadata"], "turn-1");
     }
 
+    fn sent(request: reqwest::Request) -> String {
+        String::from_utf8(request.body().unwrap().as_bytes().unwrap().to_vec()).unwrap()
+    }
+
+    #[test]
+    fn openai_instructions_reach_upstream_as_an_identical_cacheable_prefix() {
+        let instructions = "You are ZOE. Keep answers short.\n".repeat(600);
+        let schema = json!({"format": {"type": "json_schema", "name": "reply", "schema": {"type": "object"}}});
+        let turn = |text: &str| json!({"role": "user", "content": [{"type": "input_text", "text": text}]});
+        let developer = json!({"role": "developer", "content": [{"type": "input_text", "text": instructions}]});
+        let url = "https://api.openai.com/v1/responses";
+        let bodies: Vec<String> = ["What now?", "Hello, I did my walk after all!"]
+            .iter()
+            .map(|last| {
+                let body = json!({"model": "gpt-test", "instructions": instructions, "store": false,
+                    "input": [turn("Hi"), turn(last)], "text": schema, "prompt_cache_key": "zoe-brain"});
+                sent(openai_request(&provider("https://api.openai.com"), url, &body, &HeaderMap::new()).build().unwrap())
+            })
+            .collect();
+        for body in &bodies {
+            let value: Value = serde_json::from_str(body).unwrap();
+            assert!(value.get("instructions").is_none());
+            assert_eq!(value["input"][0], developer);
+            assert_eq!(value["input"][1], turn("Hi"));
+            assert_eq!(value["text"], schema);
+            assert_eq!(value["prompt_cache_key"], "zoe-brain");
+        }
+        // Byte-identical up to the message that differs: nothing per-request precedes it.
+        let prefix = |body: &str, text: &str| body[..body.find(&format!("\"{text}\"")).unwrap()].to_string();
+        let shared = prefix(&bodies[0], "What now?");
+        assert!(shared.contains(&serde_json::to_string(&instructions).unwrap()));
+        assert_eq!(prefix(&bodies[1], "Hello, I did my walk after all!"), shared);
+
+        // A string input becomes the user message after the developer message.
+        let string = cacheable_instructions(url, &json!({"instructions": "Be brief.", "input": "Hello"}));
+        assert_eq!(string, json!({"input": [
+            {"role": "developer", "content": [{"type": "input_text", "text": "Be brief."}]},
+            {"role": "user", "content": "Hello"}]}));
+        // Other OpenAI-compatible servers, and requests without instructions, are untouched.
+        for (url, body) in [
+            ("http://127.0.0.1:11434/v1/responses", json!({"instructions": "Be brief.", "input": "Hello"})),
+            (url, json!({"input": "Hello"})),
+            (url, json!({"instructions": "", "input": "Hello"})),
+        ] {
+            assert_eq!(cacheable_instructions(url, &body), body);
+        }
+    }
+
+    #[tokio::test]
+    async fn local_refusals_reach_responses_clients_as_api_errors() {
+        let plain = (StatusCode::BAD_REQUEST, "field 'x' has no supported finite-budget billing bound").into_response();
+        let wrapped = api_error(plain).await;
+        assert_eq!(wrapped.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(wrapped.headers()[CONTENT_TYPE], "application/json");
+        let body: Value = serde_json::from_slice(&axum::body::to_bytes(wrapped.into_body(), 1 << 16).await.unwrap()).unwrap();
+        assert_eq!(body["error"]["type"], "invalid_request_error");
+        assert_eq!(body["error"]["message"], "field 'x' has no supported finite-budget billing bound");
+
+        let mut limited = crate::visitors::refused("Budget exceeded");
+        limited.headers_mut().insert("x-stoke-node", HeaderValue::from_static("openai"));
+        let limited = api_error(limited).await;
+        assert_eq!(limited.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(limited.headers().contains_key("x-stoke-admission-denied"));
+        assert_eq!(limited.headers()["x-stoke-node"], "openai");
+        let body: Value = serde_json::from_slice(&axum::body::to_bytes(limited.into_body(), 1 << 16).await.unwrap()).unwrap();
+        assert_eq!(body["error"]["type"], "rate_limit_error");
+
+        // An upstream JSON error forwarded as text keeps its body; JSON and successes are untouched.
+        let upstream = r#"{"error":{"message":"bad","type":"invalid_request_error","code":"x"}}"#;
+        let kept = api_error((StatusCode::BAD_REQUEST, upstream).into_response()).await;
+        assert_eq!(kept.headers()[CONTENT_TYPE], "application/json");
+        let body: Value = serde_json::from_slice(&axum::body::to_bytes(kept.into_body(), 1 << 16).await.unwrap()).unwrap();
+        assert_eq!(body["error"]["code"], "x");
+        let ok = api_error((StatusCode::OK, "fine").into_response()).await;
+        assert!(ok.headers()[CONTENT_TYPE].to_str().unwrap().starts_with("text/plain"));
+    }
+
+    #[test]
+    fn dashboard_reports_cached_input_tokens() {
+        let body = json!({"usage": {"input_tokens": 7897, "input_tokens_details": {"cached_tokens": 7873}, "output_tokens": 9}});
+        assert_eq!(cached_input(&body), Some((7873, 7897)));
+        assert_eq!(cached_input(&json!({"usage": {"input_tokens": 5}})), None);
+    }
+
     fn subscription_provider() -> ProviderConfig {
         ProviderConfig {
             name: "chatgpt-subscription".into(),
@@ -1027,6 +1182,8 @@ mod tests {
         inbound.insert("x-codex-turn-metadata", "turn-1".parse().unwrap());
         inbound.insert("originator", "codex_desktop".parse().unwrap());
         inbound.insert("version", "1.2.3".parse().unwrap());
+        inbound.insert("session_id", "sess-1".parse().unwrap());
+        inbound.insert("conversation_id", "conv-1".parse().unwrap());
 
         let request = build_codex_request(
             "https://chatgpt.com/backend-api/codex/responses",
@@ -1048,6 +1205,8 @@ mod tests {
         assert_eq!(headers["openai-beta"], "responses=experimental");
         assert_eq!(headers["x-openai-trace"], "trace-1");
         assert_eq!(headers["x-codex-turn-metadata"], "turn-1");
+        assert_eq!(headers["session_id"], "sess-1");
+        assert_eq!(headers["conversation_id"], "conv-1");
         assert!(
             headers.get("x-stoke-key").is_none(),
             "the gateway key must never reach ChatGPT"

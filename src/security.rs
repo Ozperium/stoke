@@ -124,9 +124,11 @@ pub fn normalize(
                 return Err("prompt_cache_key must be a string or null".into());
             }
         }
+        // Responses `text` (structured output, verbosity) adds only input tokens, which
+        // the serialized-body input bound already covers, and output stays capped.
         if let Some(k) = obj.keys().find(|k| {
             !(allowed.contains(&k.as_str())
-                || (responses && matches!(k.as_str(), "include" | "prompt_cache_key")))
+                || (responses && matches!(k.as_str(), "include" | "prompt_cache_key" | "text")))
         }) {
             return Err(format!(
                 "field '{k}' has no supported finite-budget billing bound"
@@ -538,6 +540,19 @@ mod responses_tests {
             {"type": "reasoning", "encrypted_content": "memo-blob-unseen", "summary": []}
         ]});
         assert_eq!(remembered_replay_bound("memo-model", &unseen), None);
+    }
+
+    #[test]
+    fn capped_responses_accept_structured_output() {
+        let mut request = json!({"input": "hi", "instructions": "Reply in JSON.", "store": false, "max_output_tokens": 64,
+            "text": {"format": {"type": "json_schema", "name": "reply", "strict": true,
+                "schema": {"type": "object", "properties": {"reply": {"type": "string"}}, "required": ["reply"]}},
+                "verbosity": "low"}});
+        assert_eq!(normalize(&mut request, "max_output_tokens", 100, 1, true), Ok((64, 1)));
+        let schema_bytes = serde_json::to_vec(&request["text"]).unwrap().len() as u64;
+        assert!(input_bound(&request) > schema_bytes, "schema tokens are inside the input bound");
+        let mut chat = json!({"messages": [], "text": {"format": {"type": "text"}}});
+        assert!(normalize(&mut chat, "max_tokens", 100, 1, true).is_err(), "text is a Responses field only");
     }
 
     #[test]
