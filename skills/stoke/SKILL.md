@@ -10,10 +10,10 @@ Work through the steps in order. Verify each one before moving on — an enforce
 ## 1. Install
 
 ```sh
-curl -sSf https://stokegate.com/install | sh -s -- --version nightly
+curl -sSf https://stokegate.com/install | sh
 ```
 
-This checkout prepares `v0.2.3`; verify stable publication and the exact source commit in its release manifest. `nightly` tracks newer main builds and is not stable. The package has two binaries: `stoke` is the server and owns `run claude|codex`; `stoke-cli` owns setup, init, serve, inspection, login, and ledger commands. Verify the downloaded artifact and checksum before deployment. Confirm:
+This installs the latest stable release. To pin one for reproducible deployments, pass its tag from [GitHub Releases](https://github.com/Ozperium/stoke/releases): `sh -s -- --version <tag>`. `nightly` tracks newer main builds and is not stable; use it only if the user asks for it. The package has two binaries: `stoke` is the server and owns `run claude|codex`; `stoke-cli` owns setup, init, serve, inspection, login, and ledger commands. The installer should print `Checksum verified`; if it does not, verify the archive against its published `.sha256` before deployment. Confirm:
 
 ```sh
 stoke-cli version
@@ -78,16 +78,27 @@ Send the key with `x-stoke-key: gateway-key` or `Authorization: Bearer gateway-k
 
 ## 6. Prove enforcement actually works
 
-Do not declare success on a `200`. Show the user a refusal:
+Do not declare success on a `200`. Show the user a refusal.
+
+**Loop breaker — works with any model.** Send the same prompt five times inside 60 seconds:
 
 ```sh
-# spend accrues, then the cap refuses. Repeat until you see the 429.
-curl -s -w '\n%{http_code}\n' -X POST localhost:8787/v1/chat/completions \
-  -H "Authorization: Bearer agent-key" -H "Content-Type: application/json" \
-  -d '{"model":"<a model from /v1/nodes>","messages":[{"role":"user","content":"hi"}]}'
+for i in 1 2 3 4 5; do
+  curl -s -w '\n%{http_code}\n' -X POST localhost:8787/v1/chat/completions \
+    -H "Authorization: Bearer agent-key" -H "Content-Type: application/json" \
+    -d '{"model":"<a model from /v1/nodes>","messages":[{"role":"user","content":"hi"}]}'
+done
 ```
 
-Over the cap, the body reads `Budget exceeded: $X / $Y`. Send the same prompt five times inside 60 seconds and the loop breaker returns `Loop detected: key blocked for 120s`.
+The fifth returns `429` with `Loop detected: ...`, and the key is blocked for 120 seconds.
+
+**Budget cap — needs a priced model.** A local model with no price accrues no spend, so repeating requests to it never reaches the cap. If the user has a model with a `[pricing.models."<model>"]` entry:
+
+1. Set `budget_usd = 0.000001` for the key and restart Stoke. Do not use `0`: that means no cap.
+2. Send one request to the priced model. It returns `429` with `Budget exceeded ...` before the provider is contacted, so the test spends nothing.
+3. Restore the user's cap and restart again.
+
+If no model is priced, tell the user the dollar cap has nothing to meter yet.
 
 Check the ledger any time:
 
